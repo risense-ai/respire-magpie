@@ -162,6 +162,8 @@ const scratch = mkdtempSync(join(tmpdir(), 'respire-check-'));
 try {
   const stateDir = join(scratch, 'state');
   mkdirSync(stateDir, { recursive: true });
+  // Keep every local discovery path on the fixture, including the port fallback.
+  process.env.RSRS_RPC_PORT = String(server.address().port);
   const runtimeDir = join(process.env.RSRS_DATA_DIR, 'runtime');
   mkdirSync(join(runtimeDir, '.owner-credentials-fixture-instance'), { recursive: true, mode: 0o700 });
   writeFileSync(join(runtimeDir, '.owner-credentials-fixture-instance', 'secret'), ownerSecret, { mode: 0o600 });
@@ -169,7 +171,7 @@ try {
   assert(pkg.files.includes('respire-runtime-client.mjs'));
   assert.equal(options().url, ''); assert.equal(pkg.magpie.options.runtimeUrl, '');
   const localCall = runtimeCall(options());
-  await accountIdentity(options(), localCall);
+  assert.equal(await accountIdentity(options(), localCall), digest('', 'fixture-account', 'fixture-instance', 1, 'fixture', 'fixture-space'));
   assert.deepEqual((await localCall(['query-log'])).details.items, []);
   await localCall(['query-log', '--limit', '1']);
   assert.equal(handshakes, 2, 'Each query-log request needs a fresh owner lease');
