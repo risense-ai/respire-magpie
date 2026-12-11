@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Store, accountIdentity, stateDirectory, digest } from './state.mjs';
-import { rpc, receipt, hasSecret, validId, options } from './runtime.mjs';
+import { runtimeCall, receipt, hasSecret, validId, options } from './runtime.mjs';
 import { archiveTurn } from './archive.mjs';
 import { generate } from './generation.mjs';
 import { acquireLock, alive } from './lock.mjs';
@@ -12,7 +12,7 @@ export async function processJob(store, name, { model, call: injectedCall } = {}
   let job = await store.get(name);
   if (!job || job.status !== 'queued') return;
   let signal = AbortSignal.timeout(280000);
-  const rawCall = injectedCall ?? ((args) => rpc({ ...job.o, timeout: 20000 }, args, signal));
+  let rawCall = injectedCall;
   const save = async patch => { job = { ...job, ...patch }; await store.put(name, job); };
   const controlName = 'control-' + digest(job.account, job.o.url, job.o.project);
   const beforeWrite = async () => {
@@ -29,6 +29,7 @@ export async function processJob(store, name, { model, call: injectedCall } = {}
     await save({ status: 'running', pid: process.pid, progress: { stage: 'checking' } });
     const control = await store.get(controlName);
     signal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, checkControl(job, control) - Date.now()))]);
+    rawCall ??= runtimeCall({ ...job.o, timeout: 20000 }, signal);
     if (await accountIdentity(job.o, rawCall) !== job.account) throw new Error('account-changed');
     if (job.o.readOnly || control?.readOnly || job.o.archive && control?.archive === false || job.o.capture && control?.capture === false) throw new Error('job-disabled');
     const records = [];
@@ -51,9 +52,11 @@ export async function processJob(store, name, { model, call: injectedCall } = {}
           await store.putBackup(`${entry.id}-${backup.backedUpAt.replaceAll(':', '')}.bin`, backup);
         }
         const trivial = args[0] === 'remember' && args[args.indexOf('--importance') + 1] === 'trivial';
-        if (!trivial) {
-          const at = args[0] === 'remember' ? 1 : args.indexOf('--content') + 1;
-          if (at <= 0 || typeof args[at] !== 'string') throw new Error('content-required');
+        const contentAt = args[0] === 'remember' ? 1 : args.findIndex(arg => arg === '--content' || arg.startsWith('--content='));
+        if (!trivial && contentAt >= 0) {
+          const at = args[0] === 'update' && args[contentAt] === '--content' ? contentAt + 1 : contentAt;
+          const content = args[0] === 'update' && at === contentAt ? args[at].slice('--content='.length) : args[at];
+          if (typeof content !== 'string' || !content.trim()) throw new Error('content-required');
           if (!args[at].includes(job.source)) { args = [...args]; args[at] += `\n【来源】回合 ${job.source}`; }
         }
       }
@@ -100,7 +103,7 @@ export async function processJob(store, name, { model, call: injectedCall } = {}
     await save({ status: 'completed', result, finishedAt, progress: { stage: 'completed' } });
   } catch (error) {
     await save({ status: error.message === 'control-expired' && !job.writeAttempted ? 'expired' : 'unconfirmed',
-      error: /^[a-z-]{1,64}$/.test(error.message) ? error.message : 'archive-failed', finishedAt: new Date().toISOString() });
+      error: error.code ?? (/^[a-z-]{1,64}$/.test(error.message) ? error.message : 'archive-failed'), finishedAt: new Date().toISOString() });
   }
   try {
     await store.change('session-' + job.sessionKey, async (session = {}, persist) => persist({ ...session,
@@ -151,9 +154,10 @@ async function cli() {
   if (command === 'setup') {
     const o = options({ stateDir: dir });
     const signal = AbortSignal.timeout(5000);
-    const status = await rpc(o, ['status'], signal), mode = await rpc(o, ['agent-config'], signal);
+    const call = runtimeCall(o, signal);
+    const status = await call(['status']), mode = await call(['agent-config']);
     await store.key();
-    console.log(JSON.stringify({ node: process.version, stateDir: dir, runtimeReady: status.status === 'ok' && status.summary?.unlocked === true,
+    console.log(JSON.stringify({ node: process.version, stateDir: dir, runtimeReady: status.status === 'ok' && status.summary?.status === 'ready' && status.summary?.store_ready === true,
       readonly: mode.summary?.readonly, memoryOff: mode.summary?.memory_off, note: 'Generation configuration is set in the Magpie plugin page; setup does not send a model request.' })); return;
   }
   if (command === 'run') return runQueue(dir);

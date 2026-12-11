@@ -1,6 +1,7 @@
 import { mkdir, open, readFile, rename, unlink, readdir, link, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createCipheriv, createDecipheriv, randomBytes, createHash } from 'node:crypto';
 import { acquireLock } from './lock.mjs';
 
@@ -29,7 +30,14 @@ export async function writeFileAtomic(path, text) {
   const temp = path + '.' + randomBytes(8).toString('hex') + '.tmp';
   const handle = await open(temp, 'wx', 0o600);
   try { await handle.writeFile(text); await handle.sync(); } finally { await handle.close(); }
-  await rename(temp, path);
+  for (let attempt = 0; ; attempt++) {
+    try { await rename(temp, path); return; }
+    catch (error) {
+      // Windows readers can briefly block replacement while polling a worker's receipt.
+      if (process.platform !== 'win32' || error.code !== 'EPERM' || attempt === 2) throw error;
+      await delay(25);
+    }
+  }
 }
 
 export class Store {
@@ -133,6 +141,7 @@ export class Store {
 export async function accountIdentity(o, call) {
   const doc = await call(['status']);
   const s = doc.summary;
-  if (doc.status !== 'ok' || !s?.data_dir || !s.session?.has_session || s.unlocked !== true) throw new Error('runtime-not-ready');
-  return digest(o.url, s.data_dir, s.session.user, s.session.addr);
+  if (doc.status !== 'ok' || s?.status !== 'ready' || s.store_ready !== true || !s.data_dir || !s.account_id ||
+      !s.instance_id || !Number.isSafeInteger(s.generation) || s.generation < 0 || !['normal', 'readonly'].includes(s.workspace_mode)) throw new Error('runtime-not-ready');
+  return digest(o.url, s.account_id, s.instance_id, s.generation, s.data_dir, s.active_space_id);
 }

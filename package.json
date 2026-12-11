@@ -13,6 +13,7 @@
   "files": [
     "respire.hooks.mjs",
     "runtime.mjs",
+    "respire-runtime-client.mjs",
     "lock.mjs",
     "conversation.mjs",
     "page",
@@ -35,7 +36,7 @@
   "magpie": {
     "hooks": "./respire.hooks.mjs",
     "options": {
-      "runtimeUrl": "http://127.0.0.1:15169",
+      "runtimeUrl": "",
       "project": "",
       "gatewayTimeoutMs": 5000,
       "requestTimeoutMs": 1500,

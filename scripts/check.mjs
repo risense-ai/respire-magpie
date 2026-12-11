@@ -5,13 +5,14 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
+import { createHmac } from 'node:crypto';
 import { onRequest, onResponse, reset } from '../respire.hooks.mjs';
 import { options, hasSecret } from '../runtime.mjs';
 import { Store, digest, accountIdentity, decryptRecord } from '../state.mjs';
 import { processJob, runQueue } from '../worker.mjs';
 import { acquireLock } from '../lock.mjs';
 import { enqueue, checkControl, controlSignature, CONTROL_LEASE_MS } from '../queue.mjs';
-import { rpc } from '../runtime.mjs';
+import { runtimeCall } from '../runtime.mjs';
 import { memoryTools } from '../memory-tools.mjs';
 import { prepareArchiveContext, readEvidence, parseExtraction } from '../archive-context.mjs';
 import { archiveTurn } from '../archive.mjs';
@@ -20,7 +21,8 @@ if (!process.env.RESPIRE_CHECK_HOME) {
   const isolated = mkdtempSync(join(tmpdir(), 'respire-home-'));
   try {
     execFileSync(process.execPath, [fileURLToPath(import.meta.url)], { cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: 'inherit',
-      env: { ...process.env, HOME: isolated, USERPROFILE: isolated, RESPIRE_CHECK_HOME: isolated } });
+      env: { ...process.env, HOME: isolated, USERPROFILE: isolated, RSRS_DATA_DIR: join(isolated, '.rsrs'),
+        RSRS_RPC_TOKEN: 'fixture-target', RESPIRE_MAGPIE_RUNTIME_TOKEN: 'fixture-target', RESPIRE_CHECK_HOME: isolated } });
   } finally { rmSync(isolated, { recursive: true }); }
   process.exit(0);
 }
@@ -50,11 +52,13 @@ const savedId = '22222222-2222-4222-8222-222222222222';
 const diaryId = '33333333-3333-4333-8333-333333333333';
 const commandLog = [];
 const diaryLookups = [];
+let ownerLease = '', handshakes = 0, generation = 1, denied = false;
+const ownerSecret = Buffer.alloc(48, 1);
 const entries = new Map([[id, { id, title: 'Example', content: 'Historical evidence', project: '' }]]);
 const server = createServer(async (req, res) => {
   assert(!/magpie/i.test(req.headers['user-agent'] ?? ''));
   let body = ''; for await (const chunk of req) body += chunk;
-  const r = JSON.parse(body); calls++;
+  const r = body ? JSON.parse(body) : {}; calls++;
   if (req.url === '/v1/chat/completions') {
     assert(!body.includes('Other turn: private unrelated content'), 'Daily aggregate must never reach the model through remember or show');
     const actions = [ ['recall', ['project']], ['prompt', []], ['agent-config', []], ['show', [id]],
@@ -66,66 +70,111 @@ const server = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ choices: [{ finish_reason: action ? 'tool_calls' : 'stop', message }] })); return;
   }
-  assert(r.queue_wait_ms > 0);
-  const command = r.args[1];
+  if (denied) { res.writeHead(401).end(); return; }
+  if (req.url === '/v1/auth/handshake') {
+    assert.equal(req.headers.authorization, undefined);
+    assert.deepEqual(r, { scopes: ['query-log:read'] });
+    const proof = req.headers['x-respire-handshake-proof'];
+    assert(/^rhp1_[a-f0-9]{146}$/.test(proof));
+    const bytes = Buffer.from(proof.slice(5), 'hex'), payload = bytes.subarray(0, 41);
+    assert.deepEqual(payload.subarray(0, 16), ownerSecret.subarray(32));
+    assert.equal(payload[40], 8);
+    assert.deepEqual(bytes.subarray(41), createHmac('sha256', ownerSecret.subarray(0, 32)).update('respire-local-owner-proof-v1\0').update(payload).digest());
+    ownerLease = 'fixture-lease-' + ++handshakes;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ access_token: ownerLease, token_type: 'Bearer', expires_in: 120, scopes: ['query-log:read'] })); return;
+  }
+  const url = new URL(req.url, 'http://fixture');
+  if (url.pathname === '/v1/query-log') {
+    assert(ownerLease);
+    assert.equal(req.headers.authorization, 'Bearer ' + ownerLease); ownerLease = '';
+  } else assert.equal(req.headers.authorization, 'Bearer fixture-target');
+  const path = url.pathname, q = url.searchParams;
+  const target = path.match(/^\/v1\/memories\/([^/]+)(?:\/chain)?$/)?.[1];
+  const command = path === '/v1/health' ? 'status' : path === '/v1/memories/recall' ? 'recall'
+    : path === '/v1/memories' ? 'remember' : path.endsWith('/chain') ? 'chain'
+    : target ? req.method === 'PATCH' ? 'update' : 'show'
+    : path === '/v1/diary/search' ? 'diary-search' : path === '/v1/diary/fragment' ? 'diary-fragment'
+    : path.slice('/v1/'.length);
+  assert(path.startsWith('/v1/'), path);
+  assert.equal(req.method, ['remember', 'recall'].includes(command) ? 'POST' : command === 'update' ? 'PATCH' : 'GET');
   commandLog.push(command);
-  const envelope = { status: 'ok', summary: command === 'status' ? { data_dir: 'fixture', unlocked: true, session: { has_session: true, user: 'fixture', addr: 'fixture' } }
-    : command === 'agent-config' ? { readonly: false, memory_off: false, workspace_mode: 'normal' }
-    : command === 'prompt' ? { instructions: policyReady ? fixturePolicy : '' } : {},
-    details: command === 'recall' ? (emptyRecall ? [] : [{ id }]) : command === 'prompt' ? null : command === 'chain' && oversizedChain ? { content: 'x'.repeat(16000) } : { entry: showMissingEntry ? undefined : entries.get(r.args[2]) ?? entries.get(id) } };
-  if (command === 'show') { envelope.summary.id = r.args[2]; if (r.args[2] === diaryId) wholeDiaryReads++; }
-  if (command === 'diary-search' || command === 'diary-fragment') {
+  let result;
+  if (command === 'status') result = { status: 'ready', account_id: 'fixture-account', instance_id: 'fixture-instance', generation: 1,
+    active_space_id: 'fixture-space', data_dir: 'fixture', store_ready: true, workspace_mode: 'normal', capabilities: ['auth.handshake.v1'] };
+  else if (command === 'agent-config') result = { readonly: false, memory_off: false, workspace_mode: 'normal' };
+  else if (command === 'prompt') result = { instructions: policyReady ? fixturePolicy : '' };
+  else if (command === 'query-log') result = { items: [], stats: { total: 0, with_adopted: 0, empty_candidates: 0, good_total: 0, bad_total: 0 } };
+  else if (command === 'recall') {
+    assert.equal(r.expected_scope, undefined);
+    assert(Number.isInteger(r.top_k));
+    result = { hits: emptyRecall ? [] : [{ memory: entries.get(id), score: 0.9 }] };
+  } else if (command === 'chain') result = oversizedChain ? { content: 'x'.repeat(16000) } : { ancestors: [], entry: entries.get(target), descendants: [] };
+  else if (command === 'show') {
+    if (target === diaryId) wholeDiaryReads++;
+    result = showMissingEntry ? {} : entries.get(target);
+  } else if (command === 'diary-search' || command === 'diary-fragment') {
     const oldMatch = 'Earlier write with the same marker: ' + (entries.get(diaryId)?.content.split('【来源】回合 ')[1] ?? '');
-    const text = command === 'diary-fragment' && (brokenDiary || r.args[3] === 'old-fragment') ? oldMatch : entries.get(diaryId)?.content ?? '';
-    envelope.details = { items: [{ source_id: diaryId, fragment_id: command === 'diary-fragment' ? r.args[3] : 'fixture-fragment', source_version: 'fixture-version',
-      text, start: 0, end: Array.from(text).length, truncated: false }] };
+    const text = command === 'diary-fragment' && (brokenDiary || q.get('fragment_id') === 'old-fragment') ? oldMatch : entries.get(diaryId)?.content ?? '';
+    assert.equal(q.get('max_chars'), '4000');
+    result = { items: [{ source_id: diaryId, fragment_id: command === 'diary-fragment' ? q.get('fragment_id') : 'fixture-fragment', source_version: 'fixture-version',
+      text, start: 0, end: Array.from(text).length, truncated: false }], semantic_ready: false, pending_fragments: 0, truncated: false, max_chars: 4000, offset_unit: 'unicode_scalar' };
     if (command === 'diary-fragment') {
+      assert.equal(q.get('source_id'), diaryId);
       const chars = Array.from(text), split = Math.floor(chars.length / 2);
-      envelope.details.items = [
-        { ...envelope.details.items[0], fragment_id: 'fixture-neighbor', text: chars.slice(0, split + 8).join(''), end: split + 8 },
-        { ...envelope.details.items[0], text: chars.slice(split).join(''), start: split }
+      result.items = [
+        { ...result.items[0], fragment_id: 'fixture-neighbor', text: chars.slice(0, split + 8).join(''), end: split + 8 },
+        { ...result.items[0], text: chars.slice(split).join(''), start: split }
       ];
-    }
-    if (command === 'diary-search') {
-      const sourceLookup = /^[a-f0-9]{64}$/.test(r.args[2]), mode = r.args[r.args.indexOf('--mode') + 1];
+    } else {
+      const sourceLookup = /^[a-f0-9]{64}$/.test(q.get('query')), mode = q.get('mode');
       diaryLookups.push({ sourceLookup, mode });
-      if (sourceLookup) envelope.details.items.unshift({ ...envelope.details.items[0], fragment_id: 'old-fragment', text: oldMatch, end: Array.from(oldMatch).length });
-      if ((sourceLookup || r.args[2] === 'over-budget historical fixture') && mode === 'hybrid') {
-        // Real Runtime semantic-ready output exceeded its requested 4000-character budget.
-        const unrelated = { ...envelope.details.items[0], source_id: '44444444-4444-4444-8444-444444444444', text: '' };
-        envelope.details.items.push(unrelated);
-        unrelated.text = 'x'.repeat(Math.max(0, 4033 - Array.from(JSON.stringify(envelope.details)).length));
-        envelope.details.semantic_ready = true;
+      if (sourceLookup) result.items.unshift({ ...result.items[0], fragment_id: 'old-fragment', text: oldMatch, end: Array.from(oldMatch).length });
+      if ((sourceLookup || q.get('query') === 'over-budget historical fixture') && mode === 'hybrid') {
+        const unrelated = { ...result.items[0], source_id: '44444444-4444-4444-8444-444444444444', text: '' };
+        result.items.push(unrelated);
+        unrelated.text = 'x'.repeat(Math.max(0, 4033 - Array.from(JSON.stringify(result)).length));
+        result.semantic_ready = true;
       }
     }
-  }
-  if (command === 'update') {
-    const target = r.args[2];
-    if (!entries.has(target)) { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ v: 1, id: r.id, ok: false, exit: 1, envelope: { status: 'fail', errors: ['not found'] } })); return; }
-    const previous = entries.get(target);
-    updatedFrom = previous.content;
-    const contentAt = r.args.indexOf('--content');
-    entries.set(target, { ...previous, content: contentAt >= 0 ? r.args[contentAt + 1] : previous.content });
-    writes++; envelope.summary.id = target; envelope.details = { entry: entries.get(target) };
-  }
-  if (command === 'remember') {
-    if (r.args[2] === 'pending-fixture-content') {
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ v: 1, id: r.id, ok: false, exit: 2, envelope: { status: 'pending', summary: {}, items: [] } })); return;
+  } else if (command === 'remember' || command === 'update') {
+    assert.deepEqual(r.expected_scope, { account_id: 'fixture-account', instance_id: 'fixture-instance', generation: 1, data_dir: 'fixture', space_id: 'fixture-space' });
+    if (r.content === 'pending-fixture-content') { res.writeHead(409).end(); return; }
+    if (command === 'update') {
+      if (!entries.has(target)) { res.writeHead(404).end(); return; }
+      const previous = entries.get(target); updatedFrom = previous.content;
+      entries.set(target, { ...previous, ...r });
+      result = entries.get(target);
+    } else {
+      const writtenId = r.importance === 'trivial' ? diaryId : savedId;
+      result = { id: writtenId, title: r.title ?? 'Saved', content: r.importance === 'trivial' ? 'Other turn: private unrelated content.\n' + r.content : r.content,
+        project: r.project ?? '', importance: r.importance ?? 'important' };
+      entries.set(writtenId, result);
     }
-    const writtenId = r.args.includes('trivial') ? diaryId : savedId;
-    writes++; entries.set(writtenId, { id: writtenId, title: 'Saved', content: r.args.includes('trivial') ? 'Other turn: private unrelated content.\n' + r.args[2] : r.args[2], project: '', importance: r.args.includes('trivial') ? 'trivial' : 'important' }); envelope.summary.id = writtenId;
-    if (writtenId === diaryId) envelope.details = { entry: entries.get(diaryId) };
+    writes++;
     if (unknownWrite) { res.destroy(); return; }
-  }
+  } else assert.fail('Unexpected route: ' + path);
   res.setHeader('Content-Type', 'application/json');
-  res.end(JSON.stringify({ v: 1, id: r.id, ok: true, exit: 0, envelope }));
+  res.end(JSON.stringify(result));
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const scratch = mkdtempSync(join(tmpdir(), 'respire-check-'));
 try {
   const stateDir = join(scratch, 'state');
   mkdirSync(stateDir, { recursive: true });
+  const runtimeDir = join(process.env.RSRS_DATA_DIR, 'runtime');
+  mkdirSync(join(runtimeDir, '.owner-credentials-fixture-instance'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runtimeDir, '.owner-credentials-fixture-instance', 'secret'), ownerSecret, { mode: 0o600 });
+  writeFileSync(join(runtimeDir, 'endpoint.json'), JSON.stringify({ url: `http://127.0.0.1:${server.address().port}`, instance_id: 'fixture-instance' }));
+  assert(pkg.files.includes('respire-runtime-client.mjs'));
+  assert.equal(options().url, ''); assert.equal(pkg.magpie.options.runtimeUrl, '');
+  const localCall = runtimeCall(options());
+  await accountIdentity(options(), localCall);
+  assert.deepEqual((await localCall(['query-log'])).details.items, []);
+  await localCall(['query-log', '--limit', '1']);
+  assert.equal(handshakes, 2, 'Each query-log request needs a fresh owner lease');
+  await assert.rejects(() => runtimeCall(options({ runtimeUrl: `http://127.0.0.1:${server.address().port}` }))(['query-log']), error => error.code === 'owner_required');
+  assert.equal(handshakes, 2, 'Explicit targets must never read local owner credentials');
   const deadPid = Number(execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }));
   const stalePath = join(stateDir, 'stale.lock');
   mkdirSync(stalePath); writeFileSync(join(stalePath, `${deadPid}-abcdef.owner`), 'fixture');
@@ -158,12 +207,12 @@ try {
     assert.equal(await onRequest(body, { ...ctx, origin: 'gateway-key' }), undefined);
   }
   oversizedChain = true;
-  entries.get(id).kind = 'decision';
+  entries.get(id).category = 'decision';
   const bounded = await onRequest({ messages: [{ role: 'user', content: 'Oversized chain must not hide its matching record' }] },
     { protocol: 'chat', origin: 'local', session: 'chain-budget', options: { runtimeUrl: `http://127.0.0.1:${server.address().port}`, stateDir, maxBytes: 1024 } });
   assert(JSON.stringify(bounded).includes('Historical evidence'));
   assert(JSON.stringify(bounded).includes('causalChainOmitted'));
-  oversizedChain = false; delete entries.get(id).kind;
+  oversizedChain = false; delete entries.get(id).category;
   emptyRecall = true;
   for (const protocol of ['chat', 'responses', 'anthropic', 'gemini']) {
     const ctx = { protocol, origin: 'local', session: 'empty-policy', state: {}, signal: AbortSignal.timeout(5000),
@@ -231,7 +280,7 @@ try {
   }
   const originalCtx = { ...policyCtx, session: 'history-restoration' };
   const original = await onRequest({ messages: [{ role: 'user', content: '第一回合稳定历史' }] }, originalCtx);
-  const controlKey = 'control-' + digest(await accountIdentity(options(policyCtx.options), args => rpc(options(policyCtx.options), args, policyCtx.signal)), options(policyCtx.options).url, '');
+  const controlKey = 'control-' + digest(await accountIdentity(options(policyCtx.options), args => runtimeCall(options(policyCtx.options))(args)), options(policyCtx.options).url, '');
   const controlBefore = readFileSync(concurrent.path(controlKey));
   const hotAt = commandLog.length;
   for (let i = 0; i < 30; i++) await onRequest({ messages: [{ role: 'user', content: '第一回合稳定历史' }] }, originalCtx);
@@ -247,7 +296,7 @@ try {
   assert.equal(continuation.messages[0].content, original.messages[0].content, 'Tool continuation must restore the durable block after restart');
   const o = options({ stateDir, runtimeUrl: `http://127.0.0.1:${server.address().port}`, archive: true,
     generationBaseUrl: `http://127.0.0.1:${server.address().port}/v1`, generationModel: 'fixture', authorizationEnv: 'RESPIRE_MAGPIE_FIXTURE_KEY' });
-  const store = new Store(stateDir), call = args => rpc(o, args);
+  const store = new Store(stateDir), call = runtimeCall(o);
   const account = await accountIdentity(o, call);
   const acceptedAt = Date.now();
   await store.put('control-' + digest(account, o.url, o.project), { readOnly: false, archive: true, capture: false, updatedAt: acceptedAt, signature: controlSignature(o) });
@@ -265,6 +314,7 @@ try {
   const uncertain = digest('archive-uncertain'); await store.put('job-' + uncertain, makeJob(uncertain));
   await processJob(store, 'job-' + uncertain);
   assert.equal((await store.get('job-' + uncertain)).status, 'unconfirmed');
+  assert.equal((await store.get('job-' + uncertain)).error, 'transport_error');
   const count = writes; await processJob(store, 'job-' + uncertain); assert.equal(writes, count);
   unknownWrite = false;
   const readOnlySource = digest('read-only'); const readonly = makeJob(readOnlySource); readonly.o = { ...o, readOnly: true };
@@ -340,6 +390,8 @@ try {
   let queued;
   for (let i = 0; i < 100; i++) { queued = await store.get(queuedName); if (['completed', 'unconfirmed'].includes(queued?.status)) break; await new Promise(r => setTimeout(r, 100)); }
   assert.equal(queued?.status, 'completed', JSON.stringify({ status: queued?.status, error: queued?.error, progress: queued?.progress, generationRound, commands: commandLog.slice(-15) }));
+  // Completion precedes session notification and queue drain; wait before creating another job.
+  await (await acquireLock(join(stateDir, 'worker.lock')))();
   const scopedName = 'job-' + digest('scope-check');
   const scoped = makeJob(digest('scope-check')); scoped.o = { ...o, project: 'fixture-project' };
   await store.put('control-' + digest(account, o.url, scoped.o.project), { readOnly: false, archive: true, capture: false, updatedAt: acceptedAt, signature: controlSignature(scoped.o) });
@@ -373,7 +425,7 @@ try {
     else if (round === 6) input = { command: 'show', args: [diaryId] };
     else return { role: 'assistant', content: JSON.stringify({ result: 'stored', ids: [savedId] }) };
     return { role: 'assistant', content: null, tool_calls: [{ id: 'upd-' + round, type: 'function', function: { name: 'respire_memory', arguments: JSON.stringify(input) } }] };
-  }, call: async args => { if (args[0] === 'update') updateWrites++; return rpc(o, args) } });
+  }, call: async args => { if (args[0] === 'update') updateWrites++; return runtimeCall(o)(args) } });
   const updatedJob = await store.get(updateName);
   assert.equal(updatedJob.status, 'completed', JSON.stringify({ error: updatedJob.error }));
   assert.equal(updateWrites, 1);
@@ -397,7 +449,7 @@ try {
       const input = round++ === 0 ? { command: 'show', args: [target] }
         : { command: 'update', args: [target, '--content', '绝不能无备份覆盖。', '--title', '必须失败关闭'] };
       return { role: 'assistant', content: null, tool_calls: [{ id: 'neg-' + label, type: 'function', function: { name: 'respire_memory', arguments: JSON.stringify(input) } }] };
-    }, call: async args => { if (args[0] === 'update') attempted++; return rpc(o, args); } });
+    }, call: async args => { if (args[0] === 'update') attempted++; return runtimeCall(o)(args); } });
     const job = await store.get(name);
     assert.equal(job.status, 'unconfirmed', label + ': ' + JSON.stringify({ error: job.error }));
     assert.equal(attempted, 0, label + ': the update must never reach the runtime');
@@ -492,7 +544,7 @@ try {
   await assert.rejects(() => enqueue({ ...capacityJob, source: digest('capacity-overflow') }), /queue-capacity/);
   for (const key of await capacity.jobs()) unlinkSync(capacity.path(key));
   await holdCapacity();
-  assert.equal((await call(['remember', 'pending-fixture-content'])).status, 'pending');
+  await assert.rejects(() => call(['remember', 'pending-fixture-content']), error => error.status === 409);
   const captureOptions = { ...o, archive: false, capture: true };
   for (const [label, text, expected] of [['short', '短回合🙂', 'completed'], ['large', 'x'.repeat(5000), 'unconfirmed']]) {
     const captureAcceptedAt = Date.now();
