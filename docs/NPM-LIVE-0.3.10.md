@@ -10,7 +10,7 @@ Leave `runtimeUrl` empty for local discovery using `RSRS_DATA_DIR` (default `~/.
 
 Status comes from `/v1/health`; recall, show, create and update use `/v1/memories/recall`, `/v1/memories/{id}`, `POST /v1/memories` and `PATCH /v1/memories/{id}`. Policy and configuration use `/v1/prompt` and `/v1/agent-config`. Diary reads use GET `/v1/diary/search` and `/v1/diary/fragment` with bounded query parameters. `/v1/query-log` requires a fresh owner handshake lease and therefore local discovery. Mutations pin and recheck `expected_scope`; authentication, scope and HTTP failures stop the operation, and uncertain writes are never automatically retried.
 
-`page/settings.html` still contains some historical installation and status-check text alongside changes made during the current migration. Follow README.md for current connection requirements; saving page options alone does not establish connectivity or archival acceptance.
+Follow README.md for current connection requirements; saving page options alone does not establish connectivity or archival acceptance.
 
 ## Historical verification and limits
 

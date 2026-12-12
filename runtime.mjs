@@ -41,7 +41,7 @@ export function options(raw = {}) {
 // Restricted operation arguments map to JSON routes; nothing executes a command.
 export function runtimeCall(o, signal) {
   const runtime = new RuntimeClient({ ...(o.url ? { url: o.url, token: process.env.RESPIRE_MAGPIE_RUNTIME_TOKEN } : {}),
-    timeouts: { health: o.timeout, recall: o.timeout, write: o.timeout } });
+    signal, timeouts: { health: o.timeout, recall: o.timeout, write: o.timeout } });
   return async ([command, ...args]) => {
     signal?.throwIfAborted();
     if (containsSecret(args)) throw new Failure('secret-content');
@@ -66,14 +66,14 @@ export function runtimeCall(o, signal) {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(fields)) if (!['titles', 'list'].includes(key)) query.set(key.replaceAll('-', '_'), value);
     const suffix = query.size ? '?' + query : '';
-    const health = (await runtime.connect()).healthInfo;
+    await runtime.connect();
     if (!runtime.expectedScope && runtime.healthInfo.active_space_id) runtime.expectedScope = {
       account_id: runtime.healthInfo.account_id, instance_id: runtime.healthInfo.instance_id, generation: runtime.healthInfo.generation,
       data_dir: runtime.healthInfo.data_dir, space_id: runtime.healthInfo.active_space_id };
     let summary = {}, details;
     switch (command) {
       case 'status':
-        summary = health;
+        summary = await runtime.health();
         break;
       case 'recall': {
         const result = await runtime.recall({ query: positional[0], top_k: Number(fields.limit ?? o.limit),

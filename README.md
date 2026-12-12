@@ -48,7 +48,7 @@
 
 ## 安装
 
-**首次使用须先准备并解锁 Respire Runtime。** 插件使用随包分发、无依赖的 `respire-runtime-client.mjs`，直接访问 `/v1/*` JSON 接口。它不会安装、启动或升级 Runtime，也不会管理账号。前台 Agent 请连接同一 Runtime 的 `/mcp`，后台归档通过 HTTP 完成。
+**首次使用须先准备并解锁 [Respire Runtime](https://github.com/risense-ai/respire)。** 插件使用随包分发、无依赖的 `respire-runtime-client.mjs`，直接访问 `/v1/*` JSON 接口。它不会安装、启动或升级 Runtime，也不会管理账号。前台 Agent 请连接同一 Runtime 的 `/mcp`，后台归档通过 HTTP 完成。
 
 Runtime 地址留空时，客户端按主数据目录（`RSRS_DATA_DIR`，默认 `~/.rsrs`）读取 `runtime/endpoint.json` 并核验 `/v1/health`，再按客户端契约进行端口发现；本地 Bearer 来自 `RSRS_RPC_TOKEN` 或 `runtime/token`。只有连接失败或超时才推进发现，鉴权与身份错误直接失败。
 
@@ -110,7 +110,7 @@ magpie plugin add @rsrsai/magpie
 
 ## 使用方式
 
-首次使用按顺序完成：准备并解锁 Runtime → 核验 `/v1/health` → 安装 Magpie 插件 → 配置 Runtime 连接与归档生成模型。前台 Agent 使用 Runtime `/mcp`；仅安装插件或保存配置不代表读存已经可用。当前 `page/settings.html` 仍保留部分历史安装与检查文案，请以本文的连接方式为准。
+首次使用按顺序完成：准备并解锁 Runtime → 核验 `/v1/health` → 安装 Magpie 插件 → 配置 Runtime 连接与归档生成模型。前台 Agent 使用 Runtime `/mcp`；仅安装插件或保存配置不代表读存已经可用。
 
 ## 记忆流程
 

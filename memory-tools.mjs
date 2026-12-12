@@ -1,5 +1,5 @@
 // Reused from Respire Codex's restricted archival tools.
-import { validId } from './runtime.mjs';
+import { containsSecret, validId } from './runtime.mjs';
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const READ = new Set(['recall', 'show', 'chain', 'prompt', 'tree', 'taxonomy', 'agent-config', 'query-log', 'diary-search', 'diary-fragment'])
 const WRITE = new Set(['remember', 'update'])
@@ -99,6 +99,7 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
         const parents = args.flatMap((arg, index) => arg === '--parent' ? [args[index + 1]] : arg.startsWith('--parent=') ? [arg.slice('--parent='.length)] : [])
         if ((command === 'remember' && !trivial && !parents.length) || parents.some(parent => !validId(parent) || !shown.has(parent))) throw new Error('shown-parent-required')
         if (command === 'update' && (!validId(args[0]) || !shown.has(args[0]))) throw new Error('show-before-update')
+        if (containsSecret(args)) throw new Error('secret-content')
         const key = JSON.stringify([command, args])
         if (attempts.has(key)) throw new Error('duplicate-write')
         attempts.add(key)

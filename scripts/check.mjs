@@ -42,6 +42,10 @@ assert.equal(options().archive, true); assert.equal(pkg.magpie.options.archive, 
 assert.equal(options().showMemoryStatus, false); assert.equal(pkg.magpie.options.showMemoryStatus, false);
 assert.deepEqual(Buffer.from(pkg.magpie.icon.split(',')[1], 'base64'), readFileSync(pkg.magpie.page.icon));
 for (const path of pkg.files) assert(existsSync(path), path);
+const readme = readFileSync('README.md', 'utf8');
+assert(readme.split('## 安装')[1].split('## 配置')[0].includes('https://github.com/risense-ai/respire'));
+assert(!readme.includes('仍保留部分历史安装与检查文案'));
+assert(!readFileSync('docs/NPM-LIVE-0.3.10.md', 'utf8').includes('still contains some historical installation and status-check text'));
 for (const runtimeUrl of ['http://example.com', 'http://u:x@127.0.0.1', 'http://127.0.0.1/path']) assert.throws(() => options({ runtimeUrl }));
 assert(hasSecret({ content: '{"api_key":"fixture-secret"}' }));
 assert(hasSecret({ tool: { PGPASSWORD: 'fixture-secret' } }));
@@ -53,6 +57,7 @@ const diaryId = '33333333-3333-4333-8333-333333333333';
 const commandLog = [];
 const diaryLookups = [];
 let ownerLease = '', handshakes = 0, generation = 1, denied = false;
+let healthOverrides = {};
 const ownerSecret = Buffer.alloc(48, 1);
 const entries = new Map([[id, { id, title: 'Example', content: 'Historical evidence', project: '' }]]);
 const server = createServer(async (req, res) => {
@@ -101,7 +106,7 @@ const server = createServer(async (req, res) => {
   commandLog.push(command);
   let result;
   if (command === 'status') result = { status: 'ready', account_id: 'fixture-account', instance_id: 'fixture-instance', generation: 1,
-    active_space_id: 'fixture-space', data_dir: 'fixture', store_ready: true, workspace_mode: 'normal', capabilities: ['auth.handshake.v1'] };
+    active_space_id: 'fixture-space', data_dir: 'fixture', store_ready: true, workspace_mode: 'normal', capabilities: ['auth.handshake.v1'], ...healthOverrides };
   else if (command === 'agent-config') result = { readonly: false, memory_off: false, workspace_mode: 'normal' };
   else if (command === 'prompt') result = { instructions: policyReady ? fixturePolicy : '' };
   else if (command === 'query-log') result = { items: [], stats: { total: 0, with_adopted: 0, empty_candidates: 0, good_total: 0, bad_total: 0 } };
@@ -177,6 +182,103 @@ try {
   assert.equal(handshakes, 2, 'Each query-log request needs a fresh owner lease');
   await assert.rejects(() => runtimeCall(options({ runtimeUrl: `http://127.0.0.1:${server.address().port}` }))(['query-log']), error => error.code === 'owner_required');
   assert.equal(handshakes, 2, 'Explicit targets must never read local owner credentials');
+  const healthAt = commandLog.length;
+  const initialHealth = (await localCall(['status'])).summary;
+  healthOverrides = { status: 'degraded', store_ready: false, workspace_mode: 'read_only' };
+  const freshHealth = (await localCall(['status'])).summary;
+  assert.equal(freshHealth.status, 'degraded');
+  assert.equal(freshHealth.store_ready, false);
+  assert.equal(freshHealth.workspace_mode, 'read_only');
+  assert.deepEqual(commandLog.slice(healthAt), ['status', 'status'], 'A connected caller must fetch health on every status call');
+  healthOverrides = { generation: 2 };
+  await assert.rejects(() => localCall(['status']), error => error.code === 'scope_mismatch');
+  healthOverrides = {};
+  denied = true;
+  try { await assert.rejects(() => localCall(['status']), error => error.status === 401); }
+  finally { denied = false; }
+  assert.equal((await localCall(['status'])).summary.status, 'ready');
+  const alreadyAborted = new AbortController();
+  alreadyAborted.abort(new Error('already-cancelled'));
+  const beforeAbort = calls;
+  await assert.rejects(() => runtimeCall(options(), alreadyAborted.signal)(['status']), error => error === alreadyAborted.signal.reason);
+  assert.equal(calls, beforeAbort, 'An already-cancelled caller must send no requests');
+  for (const phase of ['connect', 'status', 'recall', 'write-preflight', 'body', 'timeout']) {
+    const requests = [];
+    let reached;
+    const stalled = new Promise(resolve => { reached = resolve; });
+    const cancellationServer = createServer((req, res) => {
+      req.resume();
+      const path = new URL(req.url, 'http://fixture').pathname;
+      requests.push(path);
+      const block = ['connect', 'timeout'].includes(phase) ||
+        ['status', 'write-preflight'].includes(phase) && requests.length === 2 ||
+        ['recall', 'body'].includes(phase) && path === '/v1/memories/recall';
+      if (block) {
+        const closed = new Promise(resolve => res.once('close', resolve));
+        if (phase === 'body') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.write('{"hits":[');
+        }
+        reached({ closed });
+        return;
+      }
+      assert.equal(path, '/v1/health');
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(initialHealth));
+    });
+    await new Promise(resolve => cancellationServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const controller = new AbortController();
+      const cancelledCall = runtimeCall(options({ runtimeUrl: `http://127.0.0.1:${cancellationServer.address().port}`,
+        requestTimeoutMs: phase === 'timeout' ? 100 : 1000 }), controller.signal);
+      const args = phase === 'write-preflight' ? ['remember', 'Cancellation must prevent submission']
+        : ['recall', 'body'].includes(phase) ? ['recall', 'project'] : ['status'];
+      const rejected = assert.rejects(() => cancelledCall(args), error => phase === 'timeout'
+        ? error.code === 'timeout' : error === controller.signal.reason);
+      const { closed } = await stalled;
+      if (phase !== 'timeout') controller.abort(new Error('caller-cancelled-' + phase));
+      await rejected;
+      await closed;
+      assert.deepEqual(requests, ['connect', 'timeout'].includes(phase) ? ['/v1/health']
+        : ['status', 'write-preflight'].includes(phase) ? ['/v1/health', '/v1/health']
+        : ['/v1/health', '/v1/memories/recall'], phase);
+      assert.equal(controller.signal.aborted, phase !== 'timeout');
+      assert(!requests.includes('/v1/memories'), 'Cancellation during the scope check must prevent writes');
+    } finally {
+      cancellationServer.closeAllConnections();
+      await new Promise(resolve => cancellationServer.close(resolve));
+    }
+  }
+  const secretCalls = [];
+  const preflight = memoryTools(async args => {
+    secretCalls.push(args);
+    return { status: 'ok', summary: args[0] === 'prompt' ? { instructions: 'policy' } : { id } };
+  }, { source: digest('secret-preflight') });
+  for (const command of ['recall', 'prompt', 'show']) await preflight.run({ command, args: command === 'show' ? [id] : [] });
+  const beforeSecrets = secretCalls.length;
+  const sensitive = 'password=' + 'fixture-only';
+  for (const input of [
+    { command: 'remember', args: [sensitive, '--title', 'safe title', '--parent', id] },
+    { command: 'update', args: [id, '--content', sensitive, '--title', 'safe title'] },
+    { command: 'remember', args: ['safe content', '--title', sensitive, '--parent', id] },
+    { command: 'update', args: [id, '--title', sensitive] },
+    { command: 'remember', args: [sensitive, '--importance', 'trivial'] }
+  ]) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(() => preflight.run(input), /secret-content/);
+      assert.equal(preflight.uncertain, false, 'A pre-flight rejection must remain correctable');
+      assert.equal(secretCalls.length, beforeSecrets, 'Rejected content must never reach the runtime');
+      assert.equal(preflight.commands.length, beforeSecrets);
+      assert.equal(preflight.written.size, 0);
+    }
+  }
+  const corrected = { command: 'remember', args: ['safe content', '--title', 'safe title', '--parent', id] };
+  await preflight.run(corrected);
+  assert.equal(preflight.uncertain, false);
+  assert.equal(secretCalls.length, beforeSecrets + 1, 'A corrected write must succeed on the same tool instance');
+  await assert.rejects(() => preflight.run(corrected), /duplicate-write/);
+  assert.equal(secretCalls.length, beforeSecrets + 1);
+  console.log('Runtime review regressions passed: correctable secret rejection, fresh status, caller cancellation, response-body cancellation, timeout and cancelled-write prevention.');
   const deadPid = Number(execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }));
   const stalePath = join(stateDir, 'stale.lock');
   mkdirSync(stalePath); writeFileSync(join(stalePath, `${deadPid}-abcdef.owner`), 'fixture');
@@ -205,7 +307,10 @@ try {
     const before = structuredClone(body); const result = await onRequest(body, ctx);
     assert(JSON.stringify(result).includes('Historical evidence')); assert.deepEqual(body, before);
     assert.equal(ctx.state.respire, undefined, 'Unconfigured archival must not capture a raw turn for queuing');
-    const count = calls; await onRequest(body, ctx); assert.equal(calls, count + 1);
+    const count = calls, at = commandLog.length;
+    await onRequest(body, ctx);
+    assert.equal(calls, count + 2, 'A cached turn still connects and fetches fresh account health');
+    assert.deepEqual(commandLog.slice(at), ['status', 'status'], 'A cached turn must only check account health');
     assert.equal(await onRequest(body, { ...ctx, origin: 'gateway-key' }), undefined);
   }
   oversizedChain = true;
@@ -225,7 +330,7 @@ try {
     const output = JSON.stringify(await onRequest(body, ctx));
     assert(output.includes('Complete fixture policy'), 'Empty recall must retain the complete policy');
     assert(!output.includes('Memory:') && !output.includes('Historical evidence'));
-    assert.deepEqual(commandLog.slice(at, at + 3), ['status', 'recall', 'prompt']);
+    assert.deepEqual(commandLog.slice(at, at + 4), ['status', 'status', 'recall', 'prompt']);
   }
   emptyRecall = false;
   const policyCtx = { protocol: 'chat', origin: 'local', session: 'policy-each-turn', state: {}, signal: AbortSignal.timeout(10000),
@@ -234,7 +339,7 @@ try {
     const at = commandLog.length;
     const output = await onRequest({ messages: [{ role: 'user', content }] }, policyCtx);
     assert(JSON.stringify(output).includes('Complete fixture policy'));
-    assert.deepEqual(commandLog.slice(at, at + 3), ['status', 'recall', 'prompt']);
+    assert.deepEqual(commandLog.slice(at, at + 4), ['status', 'status', 'recall', 'prompt']);
     assert(!commandLog.slice(at).includes('remember'), 'Explicit storage must not bypass policy and candidate classification');
   }
   const internalAt = commandLog.length;
@@ -286,7 +391,7 @@ try {
   const controlBefore = readFileSync(concurrent.path(controlKey));
   const hotAt = commandLog.length;
   for (let i = 0; i < 30; i++) await onRequest({ messages: [{ role: 'user', content: '第一回合稳定历史' }] }, originalCtx);
-  assert.equal(commandLog.slice(hotAt).filter(command => command === 'status').length, 30, 'Fresh account checks intentionally remain');
+  assert.equal(commandLog.slice(hotAt).filter(command => command === 'status').length, 60, 'Each caller connects and fetches fresh account health');
   assert.equal(commandLog.slice(hotAt).filter(command => command === 'recall').length, 0);
   assert.deepEqual(readFileSync(concurrent.path(controlKey)), controlBefore);
   reset();
@@ -307,7 +412,7 @@ try {
   const source = digest('archive-success'); await store.put('job-' + source, makeJob(source));
   const startupAt = commandLog.length;
   await processJob(store, 'job-' + source);
-  assert.deepEqual(commandLog.slice(startupAt, startupAt + 4), ['status', 'recall', 'prompt', 'agent-config']);
+  assert.deepEqual(commandLog.slice(startupAt, startupAt + 5), ['status', 'status', 'recall', 'prompt', 'agent-config']);
   const done = await store.get('job-' + source);
   assert.equal(done.status, 'completed', JSON.stringify({ error: done.error, progress: done.progress }));
   assert(done.result.checkedRecords.includes(savedId)); assert(done.result.checkedRecords.includes(diaryId)); assert.equal(writes, 2); assert(entries.get(savedId).content.includes(source));

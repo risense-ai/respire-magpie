@@ -112,6 +112,7 @@ export class RuntimeClient {
       options.port !== undefined ? portUrl(options.port) : null;
     if (this.remote && !this.target) fail('invalid_target', 'Remote profiles require an explicit target');
     this.token = options.token;
+    this.signal = options.signal;
     this.env = env;
     this.expectedScope = options.expectedScope === undefined ? null : scopeOf(options.expectedScope);
     this.timeouts = { ...TIMEOUTS, ...options.timeouts };
@@ -168,7 +169,8 @@ export class RuntimeClient {
     if (proof) headers['X-Respire-Handshake-Proof'] = proof;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let response;
-    const signal = AbortSignal.timeout(timeout);
+    const timeoutSignal = AbortSignal.timeout(timeout);
+    const signal = this.signal ? AbortSignal.any([this.signal, timeoutSignal]) : timeoutSignal;
     try {
       response = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body),
         redirect: 'manual', signal });
@@ -181,6 +183,7 @@ export class RuntimeClient {
       if (response.status === 204) return null;
       return await response.json();
     } catch (error) {
+      this.signal?.throwIfAborted();
       if (error instanceof RuntimeError) throw error;
       if (signal.aborted) throw new RuntimeError('timeout', 'Runtime request timed out');
       if (error instanceof SyntaxError) throw new RuntimeError('invalid_json', 'Runtime returned invalid JSON');
