@@ -13,10 +13,11 @@ export class Failure extends Error {
 
 export function options(raw = {}) {
   const url = raw.runtimeUrl === undefined || raw.runtimeUrl === '' ? null : new URL(raw.runtimeUrl);
-  // Explicit targets use only their explicit credential, including loopback tunnels.
+  // Explicit targets other than legacy defaults use only their explicit credential.
   if (url && (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', '[::1]'].includes(url.hostname) ||
       url.href.includes('@') || url.search || url.hash || url.pathname !== '/')) throw new Failure('invalid');
-  const o = { url: url?.href ?? '', project: raw.project ?? '', timeout: raw.requestTimeoutMs ?? 1500,
+  const o = { url: ['http://127.0.0.1:15169', 'http://[::1]:15169'].includes(url?.origin) ? '' : url?.href ?? '',
+    project: raw.project ?? '', timeout: raw.requestTimeoutMs ?? 1500,
     maxBytes: raw.maxBytes ?? 8000, limit: raw.limit ?? 3, remember: raw.remember ?? true, capture: raw.capture ?? false,
     readOnly: raw.readOnly ?? false, archive: raw.archive ?? true, showMemoryStatus: raw.showMemoryStatus ?? false,
     stateDir: raw.stateDir ?? '', generationBaseUrl: raw.generationBaseUrl ?? '',
@@ -44,7 +45,7 @@ export function runtimeCall(o, signal) {
     signal, timeouts: { health: o.timeout, recall: o.timeout, write: o.timeout } });
   return async ([command, ...args]) => {
     signal?.throwIfAborted();
-    if (containsSecret(args)) throw new Failure('secret-content');
+    if (['remember', 'update'].includes(command) && containsSecret(args)) throw new Failure('secret-content');
     const positional = [], fields = {};
     const allowed = {
       status: [], recall: ['titles', 'limit', 'project'], show: [], chain: ['depth'], prompt: [],

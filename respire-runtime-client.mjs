@@ -206,7 +206,9 @@ export class RuntimeClient {
     const route = requestPath(path);
     // Snapshot caller-owned input before any asynchronous scope verification.
     body = body === undefined ? undefined : JSON.parse(JSON.stringify(body));
-    if (containsSecret(body)) fail('contains_secret', 'Remove credentials before submitting this payload');
+    if ((method !== 'POST' || route !== '/v1/memories/recall') && containsSecret(body)) {
+      fail('contains_secret', 'Remove credentials before submitting this payload');
+    }
     if (route === '/v1/auth/handshake') fail('owner_required', 'Use ownerHandshake for owner authentication');
     await this.connect();
     if (route === '/v1/query-log' && method === 'GET') {

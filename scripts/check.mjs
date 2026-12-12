@@ -13,6 +13,7 @@ import { processJob, runQueue } from '../worker.mjs';
 import { acquireLock } from '../lock.mjs';
 import { enqueue, checkControl, controlSignature, CONTROL_LEASE_MS } from '../queue.mjs';
 import { runtimeCall } from '../runtime.mjs';
+import { RuntimeClient } from '../respire-runtime-client.mjs';
 import { memoryTools } from '../memory-tools.mjs';
 import { prepareArchiveContext, readEvidence, parseExtraction } from '../archive-context.mjs';
 import { archiveTurn } from '../archive.mjs';
@@ -46,7 +47,9 @@ const readme = readFileSync('README.md', 'utf8');
 assert(readme.split('## 安装')[1].split('## 配置')[0].includes('https://github.com/risense-ai/respire'));
 assert(!readme.includes('仍保留部分历史安装与检查文案'));
 assert(!readFileSync('docs/NPM-LIVE-0.3.10.md', 'utf8').includes('still contains some historical installation and status-check text'));
-for (const runtimeUrl of ['http://example.com', 'http://u:x@127.0.0.1', 'http://127.0.0.1/path']) assert.throws(() => options({ runtimeUrl }));
+for (const runtimeUrl of ['http://example.com', 'http://u:x@127.0.0.1', 'http://127.0.0.1/path',
+  'http://127.0.0.1:15169?query=value', 'http://[::1]:15169/#fragment']) assert.throws(() => options({ runtimeUrl }));
+for (const runtimeUrl of ['https://127.0.0.1:15169/', 'http://[::1]:15170/']) assert.equal(options({ runtimeUrl }).url, runtimeUrl);
 assert(hasSecret({ content: '{"api_key":"fixture-secret"}' }));
 assert(hasSecret({ tool: { PGPASSWORD: 'fixture-secret' } }));
 const id = '11111111-1111-4111-8111-111111111111';
@@ -182,6 +185,23 @@ try {
   assert.equal(handshakes, 2, 'Each query-log request needs a fresh owner lease');
   await assert.rejects(() => runtimeCall(options({ runtimeUrl: `http://127.0.0.1:${server.address().port}` }))(['query-log']), error => error.code === 'owner_required');
   assert.equal(handshakes, 2, 'Explicit targets must never read local owner credentials');
+  for (const runtimeUrl of ['http://127.0.0.1:15169', 'http://[::1]:15169'].flatMap(url =>
+    ['', '/', '?', '#', '/?', '/#', '?#', '/?#'].map(suffix => url + suffix))) {
+    const upgraded = options({ runtimeUrl });
+    assert.equal(upgraded.url, '', 'Legacy defaults must use local discovery');
+    const upgradedCall = runtimeCall(upgraded), beforeHandshake = handshakes;
+    assert.equal(await accountIdentity(upgraded, upgradedCall), await accountIdentity(options(), localCall));
+    assert.deepEqual((await upgradedCall(['query-log'])).details.items, []);
+    assert.equal(handshakes, beforeHandshake + 1, 'Upgraded defaults must retain owner handshake access');
+  }
+  for (const workspace_mode of ['normal', 'readonly', 'read_only']) {
+    healthOverrides = { workspace_mode };
+    assert.equal((await localCall(['status'])).summary.workspace_mode, workspace_mode);
+    assert.equal(await accountIdentity(options(), localCall), digest('', 'fixture-account', 'fixture-instance', 1, 'fixture', 'fixture-space'));
+  }
+  healthOverrides = { workspace_mode: 'unknown' };
+  await assert.rejects(() => accountIdentity(options(), localCall), /runtime-not-ready/);
+  healthOverrides = {};
   const healthAt = commandLog.length;
   const initialHealth = (await localCall(['status'])).summary;
   healthOverrides = { status: 'degraded', store_ready: false, workspace_mode: 'read_only' };
@@ -257,6 +277,20 @@ try {
   for (const command of ['recall', 'prompt', 'show']) await preflight.run({ command, args: command === 'show' ? [id] : [] });
   const beforeSecrets = secretCalls.length;
   const sensitive = 'password=' + 'fixture-only';
+  assert(hasSecret(sensitive));
+  const beforeReads = commandLog.length;
+  for (const args of [
+    ['recall', sensitive],
+    ['diary-search', sensitive, '--max-chars', '4000'],
+    ['diary-fragment', diaryId, sensitive, '--max-chars', '4000']
+  ]) assert.equal((await localCall(args)).status, 'ok');
+  assert.deepEqual(commandLog.slice(beforeReads), ['recall', 'diary-search', 'diary-fragment']);
+  const beforeRuntimeSecrets = calls;
+  const directClient = new RuntimeClient({ url: `http://127.0.0.1:${server.address().port}` });
+  for (const [method, path] of [['POST', '/v1/memories'], ['PATCH', `/v1/memories/${id}`]]) {
+    await assert.rejects(() => directClient.request(method, path, { content: sensitive }), error => error.code === 'contains_secret');
+    assert.equal(calls, beforeRuntimeSecrets, 'The shared client must still reject secret writes before connecting');
+  }
   for (const input of [
     { command: 'remember', args: [sensitive, '--title', 'safe title', '--parent', id] },
     { command: 'update', args: [id, '--content', sensitive, '--title', 'safe title'] },
@@ -264,6 +298,8 @@ try {
     { command: 'update', args: [id, '--title', sensitive] },
     { command: 'remember', args: [sensitive, '--importance', 'trivial'] }
   ]) {
+    await assert.rejects(() => localCall([input.command, ...input.args]), error => error.code === 'secret-content');
+    assert.equal(calls, beforeRuntimeSecrets, 'Secret writes must be rejected before any HTTP request');
     for (let attempt = 0; attempt < 2; attempt++) {
       await assert.rejects(() => preflight.run(input), /secret-content/);
       assert.equal(preflight.uncertain, false, 'A pre-flight rejection must remain correctable');
@@ -312,6 +348,19 @@ try {
     assert.equal(calls, count + 2, 'A cached turn still connects and fetches fresh account health');
     assert.deepEqual(commandLog.slice(at), ['status', 'status'], 'A cached turn must only check account health');
     assert.equal(await onRequest(body, { ...ctx, origin: 'gateway-key' }), undefined);
+  }
+  for (const readOnly of [false, true]) {
+    const at = commandLog.length, beforeWrites = writes;
+    const body = { messages: [{ role: 'user', content: sensitive }] };
+    const ctx = { protocol: 'chat', origin: 'local', session: 'secret-query-' + readOnly, state: {},
+      options: { runtimeUrl: `http://127.0.0.1:${server.address().port}`, stateDir, readOnly, capture: true } };
+    const output = await onRequest(body, ctx);
+    assert(JSON.stringify(output).includes('Historical evidence'), 'Secret-shaped queries must still receive recalled evidence');
+    assert(JSON.stringify(output).includes('Complete fixture policy'), 'Secret-shaped queries must still receive the full policy');
+    assert.deepEqual(commandLog.slice(at), ['status', 'status', 'recall', 'prompt', 'show']);
+    assert.equal(writes, beforeWrites, 'Read-only recall must not write memories');
+    assert.equal(ctx.state.respire, undefined, 'Secret-shaped queries must not be captured for archival');
+    assert.equal(body.messages[0].content, sensitive, 'Recall must leave the original query unchanged');
   }
   oversizedChain = true;
   entries.get(id).category = 'decision';

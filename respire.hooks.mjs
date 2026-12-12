@@ -176,7 +176,7 @@ export async function onRequest(body, ctx) {
     return modified ? changed : undefined;
   }
   const q = Array.from(query || originalQuery).slice(0, 8000).join('');
-  if (!q || containsSecret(originalQuery)) { ctx.report?.('skipped'); return modified ? changed : undefined; }
+  if (!q) { ctx.report?.('skipped'); return modified ? changed : undefined; }
   const key = keyOf(latest), durableKey = 'turn-' + digest(account, key);
   let entry = cache.get(key);
   if (!entry) {

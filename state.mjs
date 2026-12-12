@@ -142,6 +142,6 @@ export async function accountIdentity(o, call) {
   const doc = await call(['status']);
   const s = doc.summary;
   if (doc.status !== 'ok' || s?.status !== 'ready' || s.store_ready !== true || !s.data_dir || !s.account_id ||
-      !s.instance_id || !Number.isSafeInteger(s.generation) || s.generation < 0 || !['normal', 'readonly'].includes(s.workspace_mode)) throw new Error('runtime-not-ready');
+      !s.instance_id || !Number.isSafeInteger(s.generation) || s.generation < 0 || !['normal', 'readonly', 'read_only'].includes(s.workspace_mode)) throw new Error('runtime-not-ready');
   return digest(o.url, s.account_id, s.instance_id, s.generation, s.data_dir, s.active_space_id);
 }
