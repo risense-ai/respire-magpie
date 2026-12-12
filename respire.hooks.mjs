@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { options, rpc, Failure, bytes, validId, containsSecret, hasSecret, STORE_PREFIX, SKIP_PREFIX } from './runtime.mjs';
+import { options, runtimeCall, Failure, bytes, validId, containsSecret, hasSecret, STORE_PREFIX, SKIP_PREFIX } from './runtime.mjs';
 import { conversation } from './conversation.mjs';
 import { Store, stateDirectory, accountIdentity, digest } from './state.mjs';
 import { enqueue, wakeQueue, controlSignature } from './queue.mjs';
@@ -64,12 +64,12 @@ function block(data, budget) {
   return text;
 }
 
-async function prepare(o, query, signal, entry, extra = {}, priorPolicy) {
+async function prepare(o, call, query, entry, extra = {}, priorPolicy) {
   const data = { memories: [], ...extra };
   const scoped = o.project ? ['--project', o.project] : [];
   const recalled = SKIP_PREFIX.test(query) ? { status: 'skip', details: [] }
-    : await rpc(o, ['recall', query, '--titles', '--limit', String(o.limit), ...scoped], signal);
-  const policy = await rpc(o, ['prompt'], signal);
+    : await call(['recall', query, '--titles', '--limit', String(o.limit), ...scoped]);
+  const policy = await call(['prompt']);
   if (policy.status !== 'ok' || typeof policy.summary?.instructions !== 'string' || !policy.summary.instructions.trim()) throw new Failure('invalid');
   const rules = RULES + '\n\n' + policy.summary.instructions;
   entry.policyHash = hash(rules);
@@ -91,8 +91,7 @@ async function prepare(o, query, signal, entry, extra = {}, priorPolicy) {
   const records = await Promise.all(hits.map(async hit => {
     const id = hit.superseded_by || hit.id;
     if (!validId(id)) throw new Failure('invalid');
-    const doc = await rpc(o, ['show', id], signal);
-    if (doc.status === 'skip') return undefined;
+    const doc = await call(['show', id]);
     const e = doc.details?.entry;
     if (!e || e.id !== id || typeof e.title !== 'string' || typeof e.content !== 'string') throw new Failure('invalid');
     if ((o.project && e.project !== o.project) || containsSecret(e.title + '\n' + e.content)) return undefined;
@@ -100,7 +99,7 @@ async function prepare(o, query, signal, entry, extra = {}, priorPolicy) {
     const record = { id: e.id, title: e.title, content: e.content, updated_at: e.updated_at, project: e.project,
       computer: e.computer, device: e.device, modified_by: e.modified_by, kind: e.kind };
     if (['decision', 'skill', 'preference', 'task'].includes(String(e.kind).toLowerCase()) || /决策|报错|教训|约定|故障/.test(e.title + '\n' + e.content)) {
-      const chain = await rpc(o, ['chain', id, '--depth', '3'], signal);
+      const chain = await call(['chain', id, '--depth', '3']);
       if (chain.status !== 'ok') throw new Failure('invalid');
       if (bytes(JSON.stringify({ ...record, causalChain: chain.details })) <= o.maxBytes - 600) record.causalChain = chain.details;
       else record.causalChainOmitted = 'Read by host; exceeds memory injection budget. Do not claim to have read the chain text.';
@@ -132,8 +131,9 @@ export async function onRequest(body, ctx) {
   const keyOf = t => hash(account, identity, t.index, clean(t.text));
   const originalQuery = clean(latest.text).trim();
   let account, store, sessionKey, session;
+  const call = runtimeCall(o, ctx.signal);
   try {
-    account = await accountIdentity(o, args => rpc(o, args, ctx.signal));
+    account = await accountIdentity(o, call);
     store = new Store(stateDirectory(o)); sessionKey = digest(account, identity);
     session = o.showMemoryStatus ? await store.get('session-' + sessionKey) ?? {} : {};
     const controlName = 'control-' + digest(account, o.url, o.project);
@@ -176,7 +176,7 @@ export async function onRequest(body, ctx) {
     return modified ? changed : undefined;
   }
   const q = Array.from(query || originalQuery).slice(0, 8000).join('');
-  if (!q || containsSecret(originalQuery)) { ctx.report?.('skipped'); return modified ? changed : undefined; }
+  if (!q) { ctx.report?.('skipped'); return modified ? changed : undefined; }
   const key = keyOf(latest), durableKey = 'turn-' + digest(account, key);
   let entry = cache.get(key);
   if (!entry) {
@@ -190,7 +190,7 @@ export async function onRequest(body, ctx) {
       entry.beforeWrite = () => persist({ phase: 'writing' });
       const extra = {};
       if (o.showMemoryStatus && session.lastArchive && session.lastArchive.source !== session.reportedSource) extra.priorSave = session.lastArchive;
-      const text = await prepare(o, STORE_PREFIX.test(originalQuery) ? originalQuery : q, ctx.signal, entry, extra, priorPolicy);
+      const text = await prepare(o, call, STORE_PREFIX.test(originalQuery) ? originalQuery : q, entry, extra, priorPolicy);
       await persist({ phase: 'done', text, storage: entry.storage, policyHash: entry.policyHash });
       if (extra.priorSave) {
         try { await store.change('session-' + sessionKey, async (current = {}, save) => save({ ...current, reportedSource: extra.priorSave.source })); }

@@ -5,13 +5,15 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
+import { createHmac } from 'node:crypto';
 import { onRequest, onResponse, reset } from '../respire.hooks.mjs';
 import { options, hasSecret } from '../runtime.mjs';
 import { Store, digest, accountIdentity, decryptRecord } from '../state.mjs';
 import { processJob, runQueue } from '../worker.mjs';
 import { acquireLock } from '../lock.mjs';
 import { enqueue, checkControl, controlSignature, CONTROL_LEASE_MS } from '../queue.mjs';
-import { rpc } from '../runtime.mjs';
+import { runtimeCall } from '../runtime.mjs';
+import { RuntimeClient } from '../respire-runtime-client.mjs';
 import { memoryTools } from '../memory-tools.mjs';
 import { prepareArchiveContext, readEvidence, parseExtraction } from '../archive-context.mjs';
 import { archiveTurn } from '../archive.mjs';
@@ -20,7 +22,8 @@ if (!process.env.RESPIRE_CHECK_HOME) {
   const isolated = mkdtempSync(join(tmpdir(), 'respire-home-'));
   try {
     execFileSync(process.execPath, [fileURLToPath(import.meta.url)], { cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: 'inherit',
-      env: { ...process.env, HOME: isolated, USERPROFILE: isolated, RESPIRE_CHECK_HOME: isolated } });
+      env: { ...process.env, HOME: isolated, USERPROFILE: isolated, RSRS_DATA_DIR: join(isolated, '.rsrs'),
+        RSRS_RPC_TOKEN: 'fixture-target', RESPIRE_MAGPIE_RUNTIME_TOKEN: 'fixture-target', RESPIRE_CHECK_HOME: isolated } });
   } finally { rmSync(isolated, { recursive: true }); }
   process.exit(0);
 }
@@ -40,7 +43,13 @@ assert.equal(options().archive, true); assert.equal(pkg.magpie.options.archive, 
 assert.equal(options().showMemoryStatus, false); assert.equal(pkg.magpie.options.showMemoryStatus, false);
 assert.deepEqual(Buffer.from(pkg.magpie.icon.split(',')[1], 'base64'), readFileSync(pkg.magpie.page.icon));
 for (const path of pkg.files) assert(existsSync(path), path);
-for (const runtimeUrl of ['http://example.com', 'http://u:x@127.0.0.1', 'http://127.0.0.1/path']) assert.throws(() => options({ runtimeUrl }));
+const readme = readFileSync('README.md', 'utf8');
+assert(readme.split('## 安装')[1].split('## 配置')[0].includes('https://github.com/risense-ai/respire'));
+assert(!readme.includes('仍保留部分历史安装与检查文案'));
+assert(!readFileSync('docs/NPM-LIVE-0.3.10.md', 'utf8').includes('still contains some historical installation and status-check text'));
+for (const runtimeUrl of ['http://example.com', 'http://u:x@127.0.0.1', 'http://127.0.0.1/path',
+  'http://127.0.0.1:15169?query=value', 'http://[::1]:15169/#fragment']) assert.throws(() => options({ runtimeUrl }));
+for (const runtimeUrl of ['https://127.0.0.1:15169/', 'http://[::1]:15170/']) assert.equal(options({ runtimeUrl }).url, runtimeUrl);
 assert(hasSecret({ content: '{"api_key":"fixture-secret"}' }));
 assert(hasSecret({ tool: { PGPASSWORD: 'fixture-secret' } }));
 const id = '11111111-1111-4111-8111-111111111111';
@@ -50,11 +59,14 @@ const savedId = '22222222-2222-4222-8222-222222222222';
 const diaryId = '33333333-3333-4333-8333-333333333333';
 const commandLog = [];
 const diaryLookups = [];
+let ownerLease = '', handshakes = 0, generation = 1, denied = false;
+let healthOverrides = {};
+const ownerSecret = Buffer.alloc(48, 1);
 const entries = new Map([[id, { id, title: 'Example', content: 'Historical evidence', project: '' }]]);
 const server = createServer(async (req, res) => {
   assert(!/magpie/i.test(req.headers['user-agent'] ?? ''));
   let body = ''; for await (const chunk of req) body += chunk;
-  const r = JSON.parse(body); calls++;
+  const r = body ? JSON.parse(body) : {}; calls++;
   if (req.url === '/v1/chat/completions') {
     assert(!body.includes('Other turn: private unrelated content'), 'Daily aggregate must never reach the model through remember or show');
     const actions = [ ['recall', ['project']], ['prompt', []], ['agent-config', []], ['show', [id]],
@@ -66,66 +78,244 @@ const server = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ choices: [{ finish_reason: action ? 'tool_calls' : 'stop', message }] })); return;
   }
-  assert(r.queue_wait_ms > 0);
-  const command = r.args[1];
+  if (denied) { res.writeHead(401).end(); return; }
+  if (req.url === '/v1/auth/handshake') {
+    assert.equal(req.headers.authorization, undefined);
+    assert.deepEqual(r, { scopes: ['query-log:read'] });
+    const proof = req.headers['x-respire-handshake-proof'];
+    assert(/^rhp1_[a-f0-9]{146}$/.test(proof));
+    const bytes = Buffer.from(proof.slice(5), 'hex'), payload = bytes.subarray(0, 41);
+    assert.deepEqual(payload.subarray(0, 16), ownerSecret.subarray(32));
+    assert.equal(payload[40], 8);
+    assert.deepEqual(bytes.subarray(41), createHmac('sha256', ownerSecret.subarray(0, 32)).update('respire-local-owner-proof-v1\0').update(payload).digest());
+    ownerLease = 'fixture-lease-' + ++handshakes;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ access_token: ownerLease, token_type: 'Bearer', expires_in: 120, scopes: ['query-log:read'] })); return;
+  }
+  const url = new URL(req.url, 'http://fixture');
+  if (url.pathname === '/v1/query-log') {
+    assert(ownerLease);
+    assert.equal(req.headers.authorization, 'Bearer ' + ownerLease); ownerLease = '';
+  } else assert.equal(req.headers.authorization, 'Bearer fixture-target');
+  const path = url.pathname, q = url.searchParams;
+  const target = path.match(/^\/v1\/memories\/([^/]+)(?:\/chain)?$/)?.[1];
+  const command = path === '/v1/health' ? 'status' : path === '/v1/memories/recall' ? 'recall'
+    : path === '/v1/memories' ? 'remember' : path.endsWith('/chain') ? 'chain'
+    : target ? req.method === 'PATCH' ? 'update' : 'show'
+    : path === '/v1/diary/search' ? 'diary-search' : path === '/v1/diary/fragment' ? 'diary-fragment'
+    : path.slice('/v1/'.length);
+  assert(path.startsWith('/v1/'), path);
+  assert.equal(req.method, ['remember', 'recall'].includes(command) ? 'POST' : command === 'update' ? 'PATCH' : 'GET');
   commandLog.push(command);
-  const envelope = { status: 'ok', summary: command === 'status' ? { data_dir: 'fixture', unlocked: true, session: { has_session: true, user: 'fixture', addr: 'fixture' } }
-    : command === 'agent-config' ? { readonly: false, memory_off: false, workspace_mode: 'normal' }
-    : command === 'prompt' ? { instructions: policyReady ? fixturePolicy : '' } : {},
-    details: command === 'recall' ? (emptyRecall ? [] : [{ id }]) : command === 'prompt' ? null : command === 'chain' && oversizedChain ? { content: 'x'.repeat(16000) } : { entry: showMissingEntry ? undefined : entries.get(r.args[2]) ?? entries.get(id) } };
-  if (command === 'show') { envelope.summary.id = r.args[2]; if (r.args[2] === diaryId) wholeDiaryReads++; }
-  if (command === 'diary-search' || command === 'diary-fragment') {
+  let result;
+  if (command === 'status') result = { status: 'ready', account_id: 'fixture-account', instance_id: 'fixture-instance', generation: 1,
+    active_space_id: 'fixture-space', data_dir: 'fixture', store_ready: true, workspace_mode: 'normal', capabilities: ['auth.handshake.v1'], ...healthOverrides };
+  else if (command === 'agent-config') result = { readonly: false, memory_off: false, workspace_mode: 'normal' };
+  else if (command === 'prompt') result = { instructions: policyReady ? fixturePolicy : '' };
+  else if (command === 'query-log') result = { items: [], stats: { total: 0, with_adopted: 0, empty_candidates: 0, good_total: 0, bad_total: 0 } };
+  else if (command === 'recall') {
+    assert.equal(r.expected_scope, undefined);
+    assert(Number.isInteger(r.top_k));
+    result = { hits: emptyRecall ? [] : [{ memory: entries.get(id), score: 0.9 }] };
+  } else if (command === 'chain') result = oversizedChain ? { content: 'x'.repeat(16000) } : { ancestors: [], entry: entries.get(target), descendants: [] };
+  else if (command === 'show') {
+    if (target === diaryId) wholeDiaryReads++;
+    result = showMissingEntry ? {} : entries.get(target);
+  } else if (command === 'diary-search' || command === 'diary-fragment') {
     const oldMatch = 'Earlier write with the same marker: ' + (entries.get(diaryId)?.content.split('【来源】回合 ')[1] ?? '');
-    const text = command === 'diary-fragment' && (brokenDiary || r.args[3] === 'old-fragment') ? oldMatch : entries.get(diaryId)?.content ?? '';
-    envelope.details = { items: [{ source_id: diaryId, fragment_id: command === 'diary-fragment' ? r.args[3] : 'fixture-fragment', source_version: 'fixture-version',
-      text, start: 0, end: Array.from(text).length, truncated: false }] };
+    const text = command === 'diary-fragment' && (brokenDiary || q.get('fragment_id') === 'old-fragment') ? oldMatch : entries.get(diaryId)?.content ?? '';
+    assert.equal(q.get('max_chars'), '4000');
+    result = { items: [{ source_id: diaryId, fragment_id: command === 'diary-fragment' ? q.get('fragment_id') : 'fixture-fragment', source_version: 'fixture-version',
+      text, start: 0, end: Array.from(text).length, truncated: false }], semantic_ready: false, pending_fragments: 0, truncated: false, max_chars: 4000, offset_unit: 'unicode_scalar' };
     if (command === 'diary-fragment') {
+      assert.equal(q.get('source_id'), diaryId);
       const chars = Array.from(text), split = Math.floor(chars.length / 2);
-      envelope.details.items = [
-        { ...envelope.details.items[0], fragment_id: 'fixture-neighbor', text: chars.slice(0, split + 8).join(''), end: split + 8 },
-        { ...envelope.details.items[0], text: chars.slice(split).join(''), start: split }
+      result.items = [
+        { ...result.items[0], fragment_id: 'fixture-neighbor', text: chars.slice(0, split + 8).join(''), end: split + 8 },
+        { ...result.items[0], text: chars.slice(split).join(''), start: split }
       ];
-    }
-    if (command === 'diary-search') {
-      const sourceLookup = /^[a-f0-9]{64}$/.test(r.args[2]), mode = r.args[r.args.indexOf('--mode') + 1];
+    } else {
+      const sourceLookup = /^[a-f0-9]{64}$/.test(q.get('query')), mode = q.get('mode');
       diaryLookups.push({ sourceLookup, mode });
-      if (sourceLookup) envelope.details.items.unshift({ ...envelope.details.items[0], fragment_id: 'old-fragment', text: oldMatch, end: Array.from(oldMatch).length });
-      if ((sourceLookup || r.args[2] === 'over-budget historical fixture') && mode === 'hybrid') {
-        // Real Runtime semantic-ready output exceeded its requested 4000-character budget.
-        const unrelated = { ...envelope.details.items[0], source_id: '44444444-4444-4444-8444-444444444444', text: '' };
-        envelope.details.items.push(unrelated);
-        unrelated.text = 'x'.repeat(Math.max(0, 4033 - Array.from(JSON.stringify(envelope.details)).length));
-        envelope.details.semantic_ready = true;
+      if (sourceLookup) result.items.unshift({ ...result.items[0], fragment_id: 'old-fragment', text: oldMatch, end: Array.from(oldMatch).length });
+      if ((sourceLookup || q.get('query') === 'over-budget historical fixture') && mode === 'hybrid') {
+        const unrelated = { ...result.items[0], source_id: '44444444-4444-4444-8444-444444444444', text: '' };
+        result.items.push(unrelated);
+        unrelated.text = 'x'.repeat(Math.max(0, 4033 - Array.from(JSON.stringify(result)).length));
+        result.semantic_ready = true;
       }
     }
-  }
-  if (command === 'update') {
-    const target = r.args[2];
-    if (!entries.has(target)) { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ v: 1, id: r.id, ok: false, exit: 1, envelope: { status: 'fail', errors: ['not found'] } })); return; }
-    const previous = entries.get(target);
-    updatedFrom = previous.content;
-    const contentAt = r.args.indexOf('--content');
-    entries.set(target, { ...previous, content: contentAt >= 0 ? r.args[contentAt + 1] : previous.content });
-    writes++; envelope.summary.id = target; envelope.details = { entry: entries.get(target) };
-  }
-  if (command === 'remember') {
-    if (r.args[2] === 'pending-fixture-content') {
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ v: 1, id: r.id, ok: false, exit: 2, envelope: { status: 'pending', summary: {}, items: [] } })); return;
+  } else if (command === 'remember' || command === 'update') {
+    assert.deepEqual(r.expected_scope, { account_id: 'fixture-account', instance_id: 'fixture-instance', generation: 1, data_dir: 'fixture', space_id: 'fixture-space' });
+    if (r.content === 'pending-fixture-content') { res.writeHead(409).end(); return; }
+    if (command === 'update') {
+      if (!entries.has(target)) { res.writeHead(404).end(); return; }
+      const previous = entries.get(target); updatedFrom = previous.content;
+      entries.set(target, { ...previous, ...r });
+      result = entries.get(target);
+    } else {
+      const writtenId = r.importance === 'trivial' ? diaryId : savedId;
+      result = { id: writtenId, title: r.title ?? 'Saved', content: r.importance === 'trivial' ? 'Other turn: private unrelated content.\n' + r.content : r.content,
+        project: r.project ?? '', importance: r.importance ?? 'important' };
+      entries.set(writtenId, result);
     }
-    const writtenId = r.args.includes('trivial') ? diaryId : savedId;
-    writes++; entries.set(writtenId, { id: writtenId, title: 'Saved', content: r.args.includes('trivial') ? 'Other turn: private unrelated content.\n' + r.args[2] : r.args[2], project: '', importance: r.args.includes('trivial') ? 'trivial' : 'important' }); envelope.summary.id = writtenId;
-    if (writtenId === diaryId) envelope.details = { entry: entries.get(diaryId) };
+    writes++;
     if (unknownWrite) { res.destroy(); return; }
-  }
+  } else assert.fail('Unexpected route: ' + path);
   res.setHeader('Content-Type', 'application/json');
-  res.end(JSON.stringify({ v: 1, id: r.id, ok: true, exit: 0, envelope }));
+  res.end(JSON.stringify(result));
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const scratch = mkdtempSync(join(tmpdir(), 'respire-check-'));
 try {
   const stateDir = join(scratch, 'state');
   mkdirSync(stateDir, { recursive: true });
+  // Keep every local discovery path on the fixture, including the port fallback.
+  process.env.RSRS_RPC_PORT = String(server.address().port);
+  const runtimeDir = join(process.env.RSRS_DATA_DIR, 'runtime');
+  mkdirSync(join(runtimeDir, '.owner-credentials-fixture-instance'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runtimeDir, '.owner-credentials-fixture-instance', 'secret'), ownerSecret, { mode: 0o600 });
+  writeFileSync(join(runtimeDir, 'endpoint.json'), JSON.stringify({ url: `http://127.0.0.1:${server.address().port}`, instance_id: 'fixture-instance' }));
+  assert(pkg.files.includes('respire-runtime-client.mjs'));
+  assert.equal(options().url, ''); assert.equal(pkg.magpie.options.runtimeUrl, '');
+  const localCall = runtimeCall(options());
+  assert.equal(await accountIdentity(options(), localCall), digest('', 'fixture-account', 'fixture-instance', 1, 'fixture', 'fixture-space'));
+  assert.deepEqual((await localCall(['query-log'])).details.items, []);
+  await localCall(['query-log', '--limit', '1']);
+  assert.equal(handshakes, 2, 'Each query-log request needs a fresh owner lease');
+  await assert.rejects(() => runtimeCall(options({ runtimeUrl: `http://127.0.0.1:${server.address().port}` }))(['query-log']), error => error.code === 'owner_required');
+  assert.equal(handshakes, 2, 'Explicit targets must never read local owner credentials');
+  for (const runtimeUrl of ['http://127.0.0.1:15169', 'http://[::1]:15169'].flatMap(url =>
+    ['', '/', '?', '#', '/?', '/#', '?#', '/?#'].map(suffix => url + suffix))) {
+    const upgraded = options({ runtimeUrl });
+    assert.equal(upgraded.url, '', 'Legacy defaults must use local discovery');
+    const upgradedCall = runtimeCall(upgraded), beforeHandshake = handshakes;
+    assert.equal(await accountIdentity(upgraded, upgradedCall), await accountIdentity(options(), localCall));
+    assert.deepEqual((await upgradedCall(['query-log'])).details.items, []);
+    assert.equal(handshakes, beforeHandshake + 1, 'Upgraded defaults must retain owner handshake access');
+  }
+  for (const workspace_mode of ['normal', 'readonly', 'read_only']) {
+    healthOverrides = { workspace_mode };
+    assert.equal((await localCall(['status'])).summary.workspace_mode, workspace_mode);
+    assert.equal(await accountIdentity(options(), localCall), digest('', 'fixture-account', 'fixture-instance', 1, 'fixture', 'fixture-space'));
+  }
+  healthOverrides = { workspace_mode: 'unknown' };
+  await assert.rejects(() => accountIdentity(options(), localCall), /runtime-not-ready/);
+  healthOverrides = {};
+  const healthAt = commandLog.length;
+  const initialHealth = (await localCall(['status'])).summary;
+  healthOverrides = { status: 'degraded', store_ready: false, workspace_mode: 'read_only' };
+  const freshHealth = (await localCall(['status'])).summary;
+  assert.equal(freshHealth.status, 'degraded');
+  assert.equal(freshHealth.store_ready, false);
+  assert.equal(freshHealth.workspace_mode, 'read_only');
+  assert.deepEqual(commandLog.slice(healthAt), ['status', 'status'], 'A connected caller must fetch health on every status call');
+  healthOverrides = { generation: 2 };
+  await assert.rejects(() => localCall(['status']), error => error.code === 'scope_mismatch');
+  healthOverrides = {};
+  denied = true;
+  try { await assert.rejects(() => localCall(['status']), error => error.status === 401); }
+  finally { denied = false; }
+  assert.equal((await localCall(['status'])).summary.status, 'ready');
+  const alreadyAborted = new AbortController();
+  alreadyAborted.abort(new Error('already-cancelled'));
+  const beforeAbort = calls;
+  await assert.rejects(() => runtimeCall(options(), alreadyAborted.signal)(['status']), error => error === alreadyAborted.signal.reason);
+  assert.equal(calls, beforeAbort, 'An already-cancelled caller must send no requests');
+  for (const phase of ['connect', 'status', 'recall', 'write-preflight', 'body', 'timeout']) {
+    const requests = [];
+    let reached;
+    const stalled = new Promise(resolve => { reached = resolve; });
+    const cancellationServer = createServer((req, res) => {
+      req.resume();
+      const path = new URL(req.url, 'http://fixture').pathname;
+      requests.push(path);
+      const block = ['connect', 'timeout'].includes(phase) ||
+        ['status', 'write-preflight'].includes(phase) && requests.length === 2 ||
+        ['recall', 'body'].includes(phase) && path === '/v1/memories/recall';
+      if (block) {
+        if (phase === 'body') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.write('{"hits":[');
+        }
+        reached();
+        return;
+      }
+      assert.equal(path, '/v1/health');
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(initialHealth));
+    });
+    await new Promise(resolve => cancellationServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const controller = new AbortController();
+      const cancelledCall = runtimeCall(options({ runtimeUrl: `http://127.0.0.1:${cancellationServer.address().port}`,
+        requestTimeoutMs: phase === 'timeout' ? 100 : 1000 }), controller.signal);
+      const args = phase === 'write-preflight' ? ['remember', 'Cancellation must prevent submission']
+        : ['recall', 'body'].includes(phase) ? ['recall', 'project'] : ['status'];
+      const rejected = assert.rejects(() => cancelledCall(args), error => phase === 'timeout'
+        ? error.code === 'timeout' : error === controller.signal.reason);
+      await stalled;
+      if (phase !== 'timeout') controller.abort(new Error('caller-cancelled-' + phase));
+      await rejected;
+      assert.deepEqual(requests, ['connect', 'timeout'].includes(phase) ? ['/v1/health']
+        : ['status', 'write-preflight'].includes(phase) ? ['/v1/health', '/v1/health']
+        : ['/v1/health', '/v1/memories/recall'], phase);
+      assert.equal(controller.signal.aborted, phase !== 'timeout');
+      assert(!requests.includes('/v1/memories'), 'Cancellation during the scope check must prevent writes');
+    } finally {
+      // Bun 1.3.6 does not emit response 'close' on fetch abort; explicitly close stalled connections.
+      await new Promise((resolve, reject) => {
+        cancellationServer.close(error => error ? reject(error) : resolve());
+        cancellationServer.closeAllConnections();
+      });
+    }
+  }
+  const secretCalls = [];
+  const preflight = memoryTools(async args => {
+    secretCalls.push(args);
+    return { status: 'ok', summary: args[0] === 'prompt' ? { instructions: 'policy' } : { id } };
+  }, { source: digest('secret-preflight') });
+  for (const command of ['recall', 'prompt', 'show']) await preflight.run({ command, args: command === 'show' ? [id] : [] });
+  const beforeSecrets = secretCalls.length;
+  const sensitive = 'password=' + 'fixture-only';
+  assert(hasSecret(sensitive));
+  const beforeReads = commandLog.length;
+  for (const args of [
+    ['recall', sensitive],
+    ['diary-search', sensitive, '--max-chars', '4000'],
+    ['diary-fragment', diaryId, sensitive, '--max-chars', '4000']
+  ]) assert.equal((await localCall(args)).status, 'ok');
+  assert.deepEqual(commandLog.slice(beforeReads), ['recall', 'diary-search', 'diary-fragment']);
+  const beforeRuntimeSecrets = calls;
+  const directClient = new RuntimeClient({ url: `http://127.0.0.1:${server.address().port}` });
+  for (const [method, path] of [['POST', '/v1/memories'], ['PATCH', `/v1/memories/${id}`]]) {
+    await assert.rejects(() => directClient.request(method, path, { content: sensitive }), error => error.code === 'contains_secret');
+    assert.equal(calls, beforeRuntimeSecrets, 'The shared client must still reject secret writes before connecting');
+  }
+  for (const input of [
+    { command: 'remember', args: [sensitive, '--title', 'safe title', '--parent', id] },
+    { command: 'update', args: [id, '--content', sensitive, '--title', 'safe title'] },
+    { command: 'remember', args: ['safe content', '--title', sensitive, '--parent', id] },
+    { command: 'update', args: [id, '--title', sensitive] },
+    { command: 'remember', args: [sensitive, '--importance', 'trivial'] }
+  ]) {
+    await assert.rejects(() => localCall([input.command, ...input.args]), error => error.code === 'secret-content');
+    assert.equal(calls, beforeRuntimeSecrets, 'Secret writes must be rejected before any HTTP request');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(() => preflight.run(input), /secret-content/);
+      assert.equal(preflight.uncertain, false, 'A pre-flight rejection must remain correctable');
+      assert.equal(secretCalls.length, beforeSecrets, 'Rejected content must never reach the runtime');
+      assert.equal(preflight.commands.length, beforeSecrets);
+      assert.equal(preflight.written.size, 0);
+    }
+  }
+  const corrected = { command: 'remember', args: ['safe content', '--title', 'safe title', '--parent', id] };
+  await preflight.run(corrected);
+  assert.equal(preflight.uncertain, false);
+  assert.equal(secretCalls.length, beforeSecrets + 1, 'A corrected write must succeed on the same tool instance');
+  await assert.rejects(() => preflight.run(corrected), /duplicate-write/);
+  assert.equal(secretCalls.length, beforeSecrets + 1);
+  console.log('Runtime review regressions passed: correctable secret rejection, fresh status, caller cancellation, response-body cancellation, timeout and cancelled-write prevention.');
   const deadPid = Number(execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }));
   const stalePath = join(stateDir, 'stale.lock');
   mkdirSync(stalePath); writeFileSync(join(stalePath, `${deadPid}-abcdef.owner`), 'fixture');
@@ -154,16 +344,32 @@ try {
     const before = structuredClone(body); const result = await onRequest(body, ctx);
     assert(JSON.stringify(result).includes('Historical evidence')); assert.deepEqual(body, before);
     assert.equal(ctx.state.respire, undefined, 'Unconfigured archival must not capture a raw turn for queuing');
-    const count = calls; await onRequest(body, ctx); assert.equal(calls, count + 1);
+    const count = calls, at = commandLog.length;
+    await onRequest(body, ctx);
+    assert.equal(calls, count + 2, 'A cached turn still connects and fetches fresh account health');
+    assert.deepEqual(commandLog.slice(at), ['status', 'status'], 'A cached turn must only check account health');
     assert.equal(await onRequest(body, { ...ctx, origin: 'gateway-key' }), undefined);
   }
+  for (const readOnly of [false, true]) {
+    const at = commandLog.length, beforeWrites = writes;
+    const body = { messages: [{ role: 'user', content: sensitive }] };
+    const ctx = { protocol: 'chat', origin: 'local', session: 'secret-query-' + readOnly, state: {},
+      options: { runtimeUrl: `http://127.0.0.1:${server.address().port}`, stateDir, readOnly, capture: true } };
+    const output = await onRequest(body, ctx);
+    assert(JSON.stringify(output).includes('Historical evidence'), 'Secret-shaped queries must still receive recalled evidence');
+    assert(JSON.stringify(output).includes('Complete fixture policy'), 'Secret-shaped queries must still receive the full policy');
+    assert.deepEqual(commandLog.slice(at), ['status', 'status', 'recall', 'prompt', 'show']);
+    assert.equal(writes, beforeWrites, 'Read-only recall must not write memories');
+    assert.equal(ctx.state.respire, undefined, 'Secret-shaped queries must not be captured for archival');
+    assert.equal(body.messages[0].content, sensitive, 'Recall must leave the original query unchanged');
+  }
   oversizedChain = true;
-  entries.get(id).kind = 'decision';
+  entries.get(id).category = 'decision';
   const bounded = await onRequest({ messages: [{ role: 'user', content: 'Oversized chain must not hide its matching record' }] },
     { protocol: 'chat', origin: 'local', session: 'chain-budget', options: { runtimeUrl: `http://127.0.0.1:${server.address().port}`, stateDir, maxBytes: 1024 } });
   assert(JSON.stringify(bounded).includes('Historical evidence'));
   assert(JSON.stringify(bounded).includes('causalChainOmitted'));
-  oversizedChain = false; delete entries.get(id).kind;
+  oversizedChain = false; delete entries.get(id).category;
   emptyRecall = true;
   for (const protocol of ['chat', 'responses', 'anthropic', 'gemini']) {
     const ctx = { protocol, origin: 'local', session: 'empty-policy', state: {}, signal: AbortSignal.timeout(5000),
@@ -174,7 +380,7 @@ try {
     const output = JSON.stringify(await onRequest(body, ctx));
     assert(output.includes('Complete fixture policy'), 'Empty recall must retain the complete policy');
     assert(!output.includes('Memory:') && !output.includes('Historical evidence'));
-    assert.deepEqual(commandLog.slice(at, at + 3), ['status', 'recall', 'prompt']);
+    assert.deepEqual(commandLog.slice(at, at + 4), ['status', 'status', 'recall', 'prompt']);
   }
   emptyRecall = false;
   const policyCtx = { protocol: 'chat', origin: 'local', session: 'policy-each-turn', state: {}, signal: AbortSignal.timeout(10000),
@@ -183,7 +389,7 @@ try {
     const at = commandLog.length;
     const output = await onRequest({ messages: [{ role: 'user', content }] }, policyCtx);
     assert(JSON.stringify(output).includes('Complete fixture policy'));
-    assert.deepEqual(commandLog.slice(at, at + 3), ['status', 'recall', 'prompt']);
+    assert.deepEqual(commandLog.slice(at, at + 4), ['status', 'status', 'recall', 'prompt']);
     assert(!commandLog.slice(at).includes('remember'), 'Explicit storage must not bypass policy and candidate classification');
   }
   const internalAt = commandLog.length;
@@ -231,11 +437,11 @@ try {
   }
   const originalCtx = { ...policyCtx, session: 'history-restoration' };
   const original = await onRequest({ messages: [{ role: 'user', content: '第一回合稳定历史' }] }, originalCtx);
-  const controlKey = 'control-' + digest(await accountIdentity(options(policyCtx.options), args => rpc(options(policyCtx.options), args, policyCtx.signal)), options(policyCtx.options).url, '');
+  const controlKey = 'control-' + digest(await accountIdentity(options(policyCtx.options), args => runtimeCall(options(policyCtx.options))(args)), options(policyCtx.options).url, '');
   const controlBefore = readFileSync(concurrent.path(controlKey));
   const hotAt = commandLog.length;
   for (let i = 0; i < 30; i++) await onRequest({ messages: [{ role: 'user', content: '第一回合稳定历史' }] }, originalCtx);
-  assert.equal(commandLog.slice(hotAt).filter(command => command === 'status').length, 30, 'Fresh account checks intentionally remain');
+  assert.equal(commandLog.slice(hotAt).filter(command => command === 'status').length, 60, 'Each caller connects and fetches fresh account health');
   assert.equal(commandLog.slice(hotAt).filter(command => command === 'recall').length, 0);
   assert.deepEqual(readFileSync(concurrent.path(controlKey)), controlBefore);
   reset();
@@ -247,7 +453,7 @@ try {
   assert.equal(continuation.messages[0].content, original.messages[0].content, 'Tool continuation must restore the durable block after restart');
   const o = options({ stateDir, runtimeUrl: `http://127.0.0.1:${server.address().port}`, archive: true,
     generationBaseUrl: `http://127.0.0.1:${server.address().port}/v1`, generationModel: 'fixture', authorizationEnv: 'RESPIRE_MAGPIE_FIXTURE_KEY' });
-  const store = new Store(stateDir), call = args => rpc(o, args);
+  const store = new Store(stateDir), call = runtimeCall(o);
   const account = await accountIdentity(o, call);
   const acceptedAt = Date.now();
   await store.put('control-' + digest(account, o.url, o.project), { readOnly: false, archive: true, capture: false, updatedAt: acceptedAt, signature: controlSignature(o) });
@@ -256,7 +462,7 @@ try {
   const source = digest('archive-success'); await store.put('job-' + source, makeJob(source));
   const startupAt = commandLog.length;
   await processJob(store, 'job-' + source);
-  assert.deepEqual(commandLog.slice(startupAt, startupAt + 4), ['status', 'recall', 'prompt', 'agent-config']);
+  assert.deepEqual(commandLog.slice(startupAt, startupAt + 5), ['status', 'status', 'recall', 'prompt', 'agent-config']);
   const done = await store.get('job-' + source);
   assert.equal(done.status, 'completed', JSON.stringify({ error: done.error, progress: done.progress }));
   assert(done.result.checkedRecords.includes(savedId)); assert(done.result.checkedRecords.includes(diaryId)); assert.equal(writes, 2); assert(entries.get(savedId).content.includes(source));
@@ -265,6 +471,7 @@ try {
   const uncertain = digest('archive-uncertain'); await store.put('job-' + uncertain, makeJob(uncertain));
   await processJob(store, 'job-' + uncertain);
   assert.equal((await store.get('job-' + uncertain)).status, 'unconfirmed');
+  assert.equal((await store.get('job-' + uncertain)).error, 'transport_error');
   const count = writes; await processJob(store, 'job-' + uncertain); assert.equal(writes, count);
   unknownWrite = false;
   const readOnlySource = digest('read-only'); const readonly = makeJob(readOnlySource); readonly.o = { ...o, readOnly: true };
@@ -340,6 +547,8 @@ try {
   let queued;
   for (let i = 0; i < 100; i++) { queued = await store.get(queuedName); if (['completed', 'unconfirmed'].includes(queued?.status)) break; await new Promise(r => setTimeout(r, 100)); }
   assert.equal(queued?.status, 'completed', JSON.stringify({ status: queued?.status, error: queued?.error, progress: queued?.progress, generationRound, commands: commandLog.slice(-15) }));
+  // Completion precedes session notification and queue drain; wait before creating another job.
+  await (await acquireLock(join(stateDir, 'worker.lock')))();
   const scopedName = 'job-' + digest('scope-check');
   const scoped = makeJob(digest('scope-check')); scoped.o = { ...o, project: 'fixture-project' };
   await store.put('control-' + digest(account, o.url, scoped.o.project), { readOnly: false, archive: true, capture: false, updatedAt: acceptedAt, signature: controlSignature(scoped.o) });
@@ -373,7 +582,7 @@ try {
     else if (round === 6) input = { command: 'show', args: [diaryId] };
     else return { role: 'assistant', content: JSON.stringify({ result: 'stored', ids: [savedId] }) };
     return { role: 'assistant', content: null, tool_calls: [{ id: 'upd-' + round, type: 'function', function: { name: 'respire_memory', arguments: JSON.stringify(input) } }] };
-  }, call: async args => { if (args[0] === 'update') updateWrites++; return rpc(o, args) } });
+  }, call: async args => { if (args[0] === 'update') updateWrites++; return runtimeCall(o)(args) } });
   const updatedJob = await store.get(updateName);
   assert.equal(updatedJob.status, 'completed', JSON.stringify({ error: updatedJob.error }));
   assert.equal(updateWrites, 1);
@@ -397,7 +606,7 @@ try {
       const input = round++ === 0 ? { command: 'show', args: [target] }
         : { command: 'update', args: [target, '--content', '绝不能无备份覆盖。', '--title', '必须失败关闭'] };
       return { role: 'assistant', content: null, tool_calls: [{ id: 'neg-' + label, type: 'function', function: { name: 'respire_memory', arguments: JSON.stringify(input) } }] };
-    }, call: async args => { if (args[0] === 'update') attempted++; return rpc(o, args); } });
+    }, call: async args => { if (args[0] === 'update') attempted++; return runtimeCall(o)(args); } });
     const job = await store.get(name);
     assert.equal(job.status, 'unconfirmed', label + ': ' + JSON.stringify({ error: job.error }));
     assert.equal(attempted, 0, label + ': the update must never reach the runtime');
@@ -492,7 +701,7 @@ try {
   await assert.rejects(() => enqueue({ ...capacityJob, source: digest('capacity-overflow') }), /queue-capacity/);
   for (const key of await capacity.jobs()) unlinkSync(capacity.path(key));
   await holdCapacity();
-  assert.equal((await call(['remember', 'pending-fixture-content'])).status, 'pending');
+  await assert.rejects(() => call(['remember', 'pending-fixture-content']), error => error.status === 409);
   const captureOptions = { ...o, archive: false, capture: true };
   for (const [label, text, expected] of [['short', '短回合🙂', 'completed'], ['large', 'x'.repeat(5000), 'unconfirmed']]) {
     const captureAcceptedAt = Date.now();

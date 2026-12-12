@@ -5,7 +5,8 @@ let busy = false;
 magpie.ready.then(async () => {
   try {
     const o = await magpie.options.get();
-    $('url').value = o.runtimeUrl ?? 'http://127.0.0.1:15169';
+    $('url').required = false;
+    $('url').value = o.runtimeUrl ?? '';
     $('project').value = o.project ?? '';
     $('remember').checked = o.remember !== false;
     $('capture').checked = o.capture === true;
@@ -23,9 +24,9 @@ $('form').onsubmit = async event => {
   event.preventDefault();
   if (busy) return;
   let url;
-  try { url = new URL($('url').value.trim()); } catch { status('请输入有效的本地 Runtime 地址。'); return; }
-  if (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', '[::1]'].includes(url.hostname) ||
-      url.href.includes('@') || url.search || url.hash || url.pathname !== '/') {
+  try { url = $('url').value.trim() ? new URL($('url').value.trim()) : null; } catch { status('请输入有效的本地 Runtime 地址。'); return; }
+  if (url && (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', '[::1]'].includes(url.hostname) ||
+      url.href.includes('@') || url.search || url.hash || url.pathname !== '/')) {
     status('地址只允许 127.0.0.1 或 [::1]，不接受凭据、路径或查询参数。'); return;
   }
   const project = $('project').value.trim();
@@ -45,7 +46,7 @@ $('form').onsubmit = async event => {
   busy = true; $('save').disabled = true;
   try {
     const previous = await magpie.options.get();
-    await magpie.options.set({ ...previous, runtimeUrl: url.href, project,
+    await magpie.options.set({ ...previous, runtimeUrl: url?.href ?? '', project,
       remember: $('remember').checked, capture: $('capture').checked, readOnly: $('readOnly').checked,
       showMemoryStatus: $('showMemoryStatus').checked, archive: $('archive').checked,
       generationBaseUrl, generationModel, authorizationEnv, stateDir });
