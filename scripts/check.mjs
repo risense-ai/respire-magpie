@@ -234,12 +234,11 @@ try {
         ['status', 'write-preflight'].includes(phase) && requests.length === 2 ||
         ['recall', 'body'].includes(phase) && path === '/v1/memories/recall';
       if (block) {
-        const closed = new Promise(resolve => res.once('close', resolve));
         if (phase === 'body') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.write('{"hits":[');
         }
-        reached({ closed });
+        reached();
         return;
       }
       assert.equal(path, '/v1/health');
@@ -255,18 +254,20 @@ try {
         : ['recall', 'body'].includes(phase) ? ['recall', 'project'] : ['status'];
       const rejected = assert.rejects(() => cancelledCall(args), error => phase === 'timeout'
         ? error.code === 'timeout' : error === controller.signal.reason);
-      const { closed } = await stalled;
+      await stalled;
       if (phase !== 'timeout') controller.abort(new Error('caller-cancelled-' + phase));
       await rejected;
-      await closed;
       assert.deepEqual(requests, ['connect', 'timeout'].includes(phase) ? ['/v1/health']
         : ['status', 'write-preflight'].includes(phase) ? ['/v1/health', '/v1/health']
         : ['/v1/health', '/v1/memories/recall'], phase);
       assert.equal(controller.signal.aborted, phase !== 'timeout');
       assert(!requests.includes('/v1/memories'), 'Cancellation during the scope check must prevent writes');
     } finally {
-      cancellationServer.closeAllConnections();
-      await new Promise(resolve => cancellationServer.close(resolve));
+      // Bun 1.3.6 does not emit response 'close' on fetch abort; explicitly close stalled connections.
+      await new Promise((resolve, reject) => {
+        cancellationServer.close(error => error ? reject(error) : resolve());
+        cancellationServer.closeAllConnections();
+      });
     }
   }
   const secretCalls = [];
