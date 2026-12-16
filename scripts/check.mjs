@@ -41,6 +41,12 @@ if (pkg.name.startsWith('@magpie-community/')) {
 }
 assert.equal(options().archive, true); assert.equal(pkg.magpie.options.archive, true);
 assert.equal(options().showMemoryStatus, false); assert.equal(pkg.magpie.options.showMemoryStatus, false);
+assert.deepEqual(options().trustedOrigins, ['local', 'magpie-key']);
+assert.deepEqual(pkg.magpie.options.trustedOrigins, ['local', 'magpie-key']);
+assert.deepEqual(options({ trustedOrigins: ['local', 'magpie-key', 'gateway-key'] }).trustedOrigins,
+  ['local', 'magpie-key', 'gateway-key']);
+for (const bad of [[], ['local', 'local'], ['nope'], ['local', 'magpie-key', 'gateway-key', 'extra']])
+  assert.throws(() => options({ trustedOrigins: bad }));
 assert.deepEqual(Buffer.from(pkg.magpie.icon.split(',')[1], 'base64'), readFileSync(pkg.magpie.page.icon));
 for (const path of pkg.files) assert(existsSync(path), path);
 const readme = readFileSync('README.md', 'utf8');
@@ -721,5 +727,92 @@ try {
   await new Promise(resolve => server.close(resolve));
   for (let i = 0; i < 100 && existsSync(join(scratch, 'state', 'worker.lock')); i++) await new Promise(r => setTimeout(r, 25));
   rmSync(scratch, { recursive: true, maxRetries: 2, retryDelay: 25 });
+}
+
+// Regression checks for page/settings.js: preserving restricted trustedOrigins across unrelated saves and rejecting empty allowlists.
+{
+  const vm = await import('node:vm');
+  const runSettingsCase = async ({ initial, concurrent, toggleGateway, newProject }) => {
+    const ids = new Map();
+    const el = id => {
+      if (!ids.has(id)) ids.set(id, { id, value: '', checked: false, disabled: false, required: false, textContent: '', onsubmit: null, onchange: null });
+      return ids.get(id);
+    };
+    let saved = null;
+    let current = structuredClone(initial);
+    const magpie = {
+      ready: Promise.resolve(),
+      options: {
+        get: async () => structuredClone(current),
+        set: async next => { saved = structuredClone(next); current = structuredClone(next); },
+      },
+    };
+    const context = { document: { getElementById: el }, magpie, URL, Set, Array, RegExp, Promise, setTimeout, clearTimeout };
+    vm.runInNewContext(readFileSync('page/settings.js', 'utf8'), context);
+    await magpie.ready;
+    await new Promise(r => setImmediate(r));
+    if (concurrent !== undefined) current = structuredClone(concurrent);
+    if (newProject !== undefined) el('project').value = newProject;
+    if (toggleGateway !== undefined) {
+      el('allowGatewayKey').checked = toggleGateway;
+      el('allowGatewayKey').onchange?.();
+    }
+    await el('form').onsubmit({ preventDefault() {} });
+    return { saved, status: el('status').textContent };
+  };
+
+  const restrictedLocal = await runSettingsCase({ initial: { trustedOrigins: ['local'], project: 'a', archive: false }, newProject: 'b' });
+  assert.deepEqual(restrictedLocal.saved?.trustedOrigins, ['local']);
+  assert.equal(restrictedLocal.saved?.project, 'b');
+
+  const restrictedGateway = await runSettingsCase({ initial: { trustedOrigins: ['gateway-key'], project: 'a', archive: false }, newProject: 'c' });
+  assert.deepEqual(restrictedGateway.saved?.trustedOrigins, ['gateway-key']);
+
+  const concurrentRevoked = await runSettingsCase({
+    initial: { trustedOrigins: ['gateway-key'], project: 'a', archive: false },
+    concurrent: { trustedOrigins: ['local'], project: 'a', archive: false },
+    newProject: 'd',
+  });
+  assert.deepEqual(concurrentRevoked.saved?.trustedOrigins, ['local']);
+  assert.equal(concurrentRevoked.saved?.project, 'd');
+
+  const emptyRejected = await runSettingsCase({ initial: { trustedOrigins: ['gateway-key'], archive: false }, toggleGateway: false });
+  assert.equal(emptyRejected.saved, null);
+  assert.match(emptyRejected.status, /至少需要保留一个可信来源/);
+
+  const toggledOn = await runSettingsCase({ initial: { trustedOrigins: ['local', 'magpie-key'], archive: false }, toggleGateway: true });
+  assert.deepEqual(toggledOn.saved?.trustedOrigins, ['local', 'magpie-key', 'gateway-key']);
+  const toggledOff = await runSettingsCase({ initial: { trustedOrigins: ['local', 'magpie-key', 'gateway-key'], archive: false }, toggleGateway: false });
+  assert.deepEqual(toggledOff.saved?.trustedOrigins, ['local', 'magpie-key']);
+
+  // Consecutive saves on the same page must not carry gatewayTouched over after the first save succeeds.
+  {
+    const ids = new Map();
+    const el = id => {
+      if (!ids.has(id)) ids.set(id, { id, value: '', checked: false, disabled: false, required: false, textContent: '', onsubmit: null, onchange: null });
+      return ids.get(id);
+    };
+    let current = { trustedOrigins: ['local', 'magpie-key'], project: 'p1', archive: false };
+    let saved = null;
+    const magpie = {
+      ready: Promise.resolve(),
+      options: {
+        get: async () => structuredClone(current),
+        set: async next => { saved = structuredClone(next); current = structuredClone(next); },
+      },
+    };
+    vm.runInNewContext(readFileSync('page/settings.js', 'utf8'), { document: { getElementById: el }, magpie, URL, Set, Array, RegExp, Promise, setTimeout, clearTimeout });
+    await magpie.ready;
+    await new Promise(r => setImmediate(r));
+    el('allowGatewayKey').checked = true;
+    el('allowGatewayKey').onchange();
+    await el('form').onsubmit({ preventDefault() {} });
+    assert.deepEqual(saved?.trustedOrigins, ['local', 'magpie-key', 'gateway-key']);
+    current = { trustedOrigins: ['local'], project: 'p1', archive: false };
+    el('project').value = 'p2';
+    await el('form').onsubmit({ preventDefault() {} });
+    assert.deepEqual(saved?.trustedOrigins, ['local']);
+    assert.equal(saved?.project, 'p2');
+  }
 }
 console.log('Package checks passed: protocol recall, cache, caller boundary, URL and icon assets.');

@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 const status = message => { $('status').textContent = message; };
 let busy = false;
+let gatewayTouched = false;
 
 magpie.ready.then(async () => {
   try {
@@ -13,6 +14,8 @@ magpie.ready.then(async () => {
     $('readOnly').checked = o.readOnly === true;
     $('archive').checked = o.archive !== false;
     $('showMemoryStatus').checked = o.showMemoryStatus === true;
+    $('allowGatewayKey').checked = Array.isArray(o.trustedOrigins) && o.trustedOrigins.includes('gateway-key');
+    $('allowGatewayKey').onchange = () => { gatewayTouched = true; };
     for (const name of ['generationBaseUrl', 'generationModel', 'stateDir']) $(name).value = o[name] ?? '';
     $('authorizationEnv').value = o.authorizationEnv ?? 'RESPIRE_MAGPIE_AUTHORIZATION';
     $('save').disabled = false;
@@ -46,10 +49,27 @@ $('form').onsubmit = async event => {
   busy = true; $('save').disabled = true;
   try {
     const previous = await magpie.options.get();
+    const knownOrigins = ['local', 'magpie-key', 'gateway-key'];
+    const currentOrigins = Array.isArray(previous?.trustedOrigins)
+      ? previous.trustedOrigins.filter(origin => knownOrigins.includes(origin))
+      : ['local', 'magpie-key'];
+    const withoutGateway = currentOrigins.filter(origin => origin !== 'gateway-key');
+    const trustedOrigins = gatewayTouched
+      ? ($('allowGatewayKey').checked
+          ? [...new Set([...withoutGateway, 'gateway-key'])]
+          : withoutGateway)
+      : currentOrigins;
+    if (trustedOrigins.length === 0) {
+      status('至少需要保留一个可信来源（取消勾选 gateway-key 前请先保留 local 或 magpie-key）。');
+      return;
+    }
     await magpie.options.set({ ...previous, runtimeUrl: url?.href ?? '', project,
       remember: $('remember').checked, capture: $('capture').checked, readOnly: $('readOnly').checked,
       showMemoryStatus: $('showMemoryStatus').checked, archive: $('archive').checked,
+      trustedOrigins,
       generationBaseUrl, generationModel, authorizationEnv, stateDir });
+    gatewayTouched = false;
+    $('allowGatewayKey').checked = trustedOrigins.includes('gateway-key');
     status('配置已保存，将用于后续请求。');
   } catch { status('保存未确认，请重新打开页面核对配置后再操作。'); }
   finally { busy = false; $('save').disabled = false; }
