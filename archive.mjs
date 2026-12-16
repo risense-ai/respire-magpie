@@ -71,7 +71,7 @@ export async function archiveTurn(job, { call, signal, progress = async () => {}
           if (hasSecret(output)) throw new Error('sensitive-memory-output');
         } else throw new Error('unsupported-tool');
       } catch (error) {
-        if (memory.uncertain) throw new Error(error.code ?? (/^[a-z-]+$/.test(error.message) ? error.message : 'write-unconfirmed'));
+        if (memory.uncertain) throw error;
         const code = /^[a-z-]+$/.test(error.message) ? error.message : 'tool-failed';
         await progress({ stage: 'tool-rejected', error: code, round: round + 1 });
         output = { error: code, advice: code === 'read-before-write'

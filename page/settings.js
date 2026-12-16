@@ -1,11 +1,13 @@
 const $ = id => document.getElementById(id);
 const status = message => { $('status').textContent = message; };
 let busy = false;
+let gatewayTouched = false;
 
 magpie.ready.then(async () => {
   try {
     const o = await magpie.options.get();
-    $('url').value = o.runtimeUrl ?? 'http://127.0.0.1:15169';
+    $('url').required = false;
+    $('url').value = o.runtimeUrl ?? '';
     $('project').value = o.project ?? '';
     $('remember').checked = o.remember !== false;
     $('capture').checked = o.capture === true;
@@ -13,6 +15,7 @@ magpie.ready.then(async () => {
     $('archive').checked = o.archive !== false;
     $('showMemoryStatus').checked = o.showMemoryStatus === true;
     $('allowGatewayKey').checked = Array.isArray(o.trustedOrigins) && o.trustedOrigins.includes('gateway-key');
+    $('allowGatewayKey').onchange = () => { gatewayTouched = true; };
     for (const name of ['generationBaseUrl', 'generationModel', 'stateDir']) $(name).value = o[name] ?? '';
     $('authorizationEnv').value = o.authorizationEnv ?? 'RESPIRE_MAGPIE_AUTHORIZATION';
     $('save').disabled = false;
@@ -24,9 +27,9 @@ $('form').onsubmit = async event => {
   event.preventDefault();
   if (busy) return;
   let url;
-  try { url = new URL($('url').value.trim()); } catch { status('请输入有效的本地 Runtime 地址。'); return; }
-  if (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', '[::1]'].includes(url.hostname) ||
-      url.href.includes('@') || url.search || url.hash || url.pathname !== '/') {
+  try { url = $('url').value.trim() ? new URL($('url').value.trim()) : null; } catch { status('请输入有效的本地 Runtime 地址。'); return; }
+  if (url && (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', '[::1]'].includes(url.hostname) ||
+      url.href.includes('@') || url.search || url.hash || url.pathname !== '/')) {
     status('地址只允许 127.0.0.1 或 [::1]，不接受凭据、路径或查询参数。'); return;
   }
   const project = $('project').value.trim();
@@ -46,11 +49,27 @@ $('form').onsubmit = async event => {
   busy = true; $('save').disabled = true;
   try {
     const previous = await magpie.options.get();
-    await magpie.options.set({ ...previous, runtimeUrl: url.href, project,
+    const knownOrigins = ['local', 'magpie-key', 'gateway-key'];
+    const currentOrigins = Array.isArray(previous?.trustedOrigins)
+      ? previous.trustedOrigins.filter(origin => knownOrigins.includes(origin))
+      : ['local', 'magpie-key'];
+    const withoutGateway = currentOrigins.filter(origin => origin !== 'gateway-key');
+    const trustedOrigins = gatewayTouched
+      ? ($('allowGatewayKey').checked
+          ? [...new Set([...withoutGateway, 'gateway-key'])]
+          : withoutGateway)
+      : currentOrigins;
+    if (trustedOrigins.length === 0) {
+      status('至少需要保留一个可信来源（取消勾选 gateway-key 前请先保留 local 或 magpie-key）。');
+      return;
+    }
+    await magpie.options.set({ ...previous, runtimeUrl: url?.href ?? '', project,
       remember: $('remember').checked, capture: $('capture').checked, readOnly: $('readOnly').checked,
       showMemoryStatus: $('showMemoryStatus').checked, archive: $('archive').checked,
-      trustedOrigins: $('allowGatewayKey').checked ? ['local', 'magpie-key', 'gateway-key'] : ['local', 'magpie-key'],
+      trustedOrigins,
       generationBaseUrl, generationModel, authorizationEnv, stateDir });
+    gatewayTouched = false;
+    $('allowGatewayKey').checked = trustedOrigins.includes('gateway-key');
     status('配置已保存，将用于后续请求。');
   } catch { status('保存未确认，请重新打开页面核对配置后再操作。'); }
   finally { busy = false; $('save').disabled = false; }

@@ -83,7 +83,7 @@ export async function acquireLock(path, { waitMs = 5000 } = {}) {
           await delay(25); continue;
         }
         // A competing release can leave the lock directory delete-pending during a probe.
-        if (process.platform === 'win32' && e.code === 'EPERM' && e.syscall === 'scandir' && e.path === path) {
+        if (process.platform === 'win32' && e.code === 'EPERM' && (e.syscall === 'scandir' || e.syscall === 'open') && e.path === path) {
           if (Date.now() >= deadline) throw e;
           await delay(25); continue;
         }

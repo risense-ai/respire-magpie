@@ -5,7 +5,7 @@ const READ = new Set(['recall', 'show', 'chain', 'prompt', 'tree', 'taxonomy', '
 const WRITE = new Set(['remember', 'update'])
 export const TOOL = {
   type: 'function', name: 'respire_memory',
-  description: 'Run rsrs memory commands. args are CLI arguments without --client-only or --json. Read policy with prompt, recall titles and show candidates before writing. Use update for the same subject, or remember with --title and --parent for a new important fact. Diary reads are bounded historical references, not verified evidence. Use only for history or insufficient/conflicting main memories. Unsupported Runtime commands must not trigger whole-diary fallback. No force, merge, credential, runtime or configuration changes.',
+  description: 'Use restricted memory operations over Runtime /v1/* JSON endpoints. args contain positional values and the documented named options; they are never executed. Foreground agents can connect to Runtime /mcp for memory tools. Read policy with prompt, recall titles and show candidates before writing. Use update for the same subject; a new important record needs a title and an already-read parent. Diary reads are bounded historical references, not verified evidence. Use only for history or insufficient/conflicting main memories. Unsupported Runtime commands must not trigger whole-diary fallback. No force, merge, credential, runtime or configuration changes.',
   inputSchema: { type: 'object', properties: { command: { type: 'string', enum: [...READ, ...WRITE] }, args: { type: 'array', items: { type: 'string' } } }, required: ['command', 'args'], additionalProperties: false },
 }
 
@@ -64,7 +64,6 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
   let recalled = false
   let policy = false
   let uncertain = false
-  let diaryUnavailable = false
   const written = new Set()
   const diaries = new Map()
   const shown = new Set()
@@ -77,13 +76,12 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
     async run(input) {
       if (!record(input) || ![...READ, ...WRITE].includes(input.command) || !Array.isArray(input.args) || input.args.some(arg => typeof arg !== 'string') || JSON.stringify(input).length > 16000) throw new Error('invalid-memory-call')
       const { command } = input
-      let args = input.args.filter(arg => arg !== '--json' && arg !== '--client-only')
+      let args = input.args
       if (args.some(arg => /^(?:--(?:direct|force|merge-ids|clear-parent|go|ensure|set|addr|data-dir))(?:=|$)/.test(arg))) throw new Error('forbidden-memory-option')
       if (command === 'taxonomy' && (args.length !== 1 || args[0] !== '--list')) throw new Error('read-only-taxonomy')
       if (command === 'agent-config' && args.length) throw new Error('read-only-config')
       if (command === 'show' && !validId(args[0])) throw new Error('full-id-required')
       const diary = command === 'diary-search' || command === 'diary-fragment'
-      if (diary && diaryUnavailable) throw new Error('diary-unsupported')
       if (diary) args = boundedDiaryArgs(command, args)
       const write = WRITE.has(command)
       const trivial = command === 'remember' && args.includes('--importance') && args[args.indexOf('--importance') + 1] === 'trivial'
@@ -92,7 +90,6 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
         if (uncertain || !recalled || !policy) throw new Error('read-before-write')
         if (command === 'update' && args.some(arg => /^--importance(?:=|$)/.test(arg))) throw new Error('importance-update-forbidden')
         if ([...diaries.keys()].some(id => !verified.has(id))) throw new Error('diary-readback-required')
-        if (containsSecret(JSON.stringify(input))) throw new Error('secret-content')
         if (trivial) {
           if (!/^[a-f0-9]{64}$/.test(source ?? '') || !args[0]?.trim()) throw new Error('diary-source-required')
           args = [...args]; args[0] += `\n【来源】回合 ${source}`
@@ -102,6 +99,7 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
         const parents = args.flatMap((arg, index) => arg === '--parent' ? [args[index + 1]] : arg.startsWith('--parent=') ? [arg.slice('--parent='.length)] : [])
         if ((command === 'remember' && !trivial && !parents.length) || parents.some(parent => !validId(parent) || !shown.has(parent))) throw new Error('shown-parent-required')
         if (command === 'update' && (!validId(args[0]) || !shown.has(args[0]))) throw new Error('show-before-update')
+        if (containsSecret(args)) throw new Error('secret-content')
         const key = JSON.stringify([command, args])
         if (attempts.has(key)) throw new Error('duplicate-write')
         attempts.add(key)
@@ -113,11 +111,10 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
         ? await readDiary(call, args[0], diaries.get(args[0]), source) : await call([command, ...args]) }
       catch (error) {
         if (command === 'show' && diaries.has(args[0])) uncertain = true
-        if (diary && error.message === 'diary-unsupported') diaryUnavailable = true
         throw error
       }
       if (diary && Array.from(JSON.stringify(doc.details ?? {})).length > Number(args[args.indexOf('--max-chars') + 1])) throw new Error('diary-output-too-large')
-      if (command === 'recall' && ['ok', 'skip'].includes(doc.status)) recalled = true
+      if (command === 'recall' && doc.status === 'ok') recalled = true
       if (command === 'prompt') {
         if (doc.status !== 'ok' || typeof doc.summary?.instructions !== 'string' || !doc.summary.instructions.trim()) throw new Error('invalid-engine-policy')
         if (recalled) policy = true
@@ -130,8 +127,7 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
         if (written.has(doc.summary.id)) verified.add(doc.summary.id)
       }
       if (write) {
-        if (doc.status === 'pending' || doc.status === 'skip') uncertain = false
-        else if (doc.status === 'ok' && validId(doc.summary?.id)) {
+        if (doc.status === 'ok' && validId(doc.summary?.id)) {
           uncertain = false; written.add(doc.summary.id); verified.delete(doc.summary.id)
           if (trivial) diaries.set(doc.summary.id, args[0])
         }
