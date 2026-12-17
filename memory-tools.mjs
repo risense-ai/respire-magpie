@@ -1,8 +1,9 @@
 // Reused from Respire Codex's restricted archival tools.
 import { containsSecret, validId } from './runtime.mjs';
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
-const READ = new Set(['recall', 'show', 'chain', 'prompt', 'tree', 'taxonomy', 'agent-config', 'query-log', 'diary-search', 'diary-fragment'])
+const READ = new Set(['recall', 'candidates', 'show', 'chain', 'prompt', 'tree', 'taxonomy', 'agent-config', 'query-log', 'diary-search', 'diary-fragment'])
 const WRITE = new Set(['remember', 'update'])
+const MAX_MEMORY_CALLS = 24
 export const TOOL = {
   type: 'function', name: 'respire_memory',
   description: 'Use restricted memory operations over Runtime /v1/* JSON endpoints. args contain positional values and the documented named options; they are never executed. Foreground agents can connect to Runtime /mcp for memory tools. Read policy with prompt, recall titles and show candidates before writing. Use update for the same subject; a new important record needs a title and an already-read parent. Diary reads are bounded historical references, not verified evidence. Use only for history or insufficient/conflicting main memories. Unsupported Runtime commands must not trigger whole-diary fallback. No force, merge, credential, runtime or configuration changes.',
@@ -84,6 +85,7 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
       const diary = command === 'diary-search' || command === 'diary-fragment'
       if (diary) args = boundedDiaryArgs(command, args)
       const write = WRITE.has(command)
+      if (commands.length >= MAX_MEMORY_CALLS && write) throw new Error('archive-budget-pending')
       const trivial = command === 'remember' && args.includes('--importance') && args[args.indexOf('--importance') + 1] === 'trivial'
       if (write) {
         if (readOnly) throw new Error('read-only')
@@ -110,6 +112,7 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
       try { doc = command === 'show' && diaries.has(args[0])
         ? await readDiary(call, args[0], diaries.get(args[0]), source) : await call([command, ...args]) }
       catch (error) {
+        if (write && (error?.code === 'candidate_review_required' || error?.status === 422)) uncertain = false
         if (command === 'show' && diaries.has(args[0])) uncertain = true
         throw error
       }
@@ -139,9 +142,9 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
       if (uncertain || !recalled || !policy) throw new Error('archive-unconfirmed')
       let receipt
       try { receipt = JSON.parse(text) } catch { throw new Error('archive-invalid-receipt') }
-      if (!['stored', 'already-stored', 'nothing-to-store', 'read-only'].includes(receipt.result) || !Array.isArray(receipt.ids) || receipt.ids.some(id => !validId(id) || !shown.has(id))) throw new Error('archive-invalid-receipt')
+      if (!['stored', 'already-stored', 'nothing-to-store', 'read-only', 'pending'].includes(receipt.result) || !Array.isArray(receipt.ids) || receipt.ids.some(id => !validId(id) || !shown.has(id))) throw new Error('archive-invalid-receipt')
       if ([...written].some(id => !verified.has(id)) || (receipt.result === 'stored' && !written.size) || (receipt.result === 'already-stored' && !receipt.ids.length)) throw new Error('archive-unverified')
-      if (!readOnly && ![...diaries.keys()].some(id => verified.has(id))) throw new Error('turn-diary-required')
+      if (!readOnly && receipt.result !== 'pending' && ![...diaries.keys()].some(id => verified.has(id))) throw new Error('turn-diary-required')
       return { result: written.size ? 'stored' : receipt.result, records: [...written], checkedRecords: [...new Set([...receipt.ids, ...verified])], calls: commands.length }
     },
   }
