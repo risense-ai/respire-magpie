@@ -85,6 +85,7 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
       const diary = command === 'diary-search' || command === 'diary-fragment'
       if (diary) args = boundedDiaryArgs(command, args)
       const write = WRITE.has(command)
+      if (commands.length >= MAX_MEMORY_CALLS && write) throw new Error('archive-budget-pending')
       const trivial = command === 'remember' && args.includes('--importance') && args[args.indexOf('--importance') + 1] === 'trivial'
       if (write) {
         if (readOnly) throw new Error('read-only')
@@ -106,7 +107,6 @@ export function memoryTools(call, { readOnly = false, source } = {}) {
         attempts.add(key)
         uncertain = true
       }
-      if (commands.length >= MAX_MEMORY_CALLS && write) throw new Error('archive-budget-pending')
       commands.push(command)
       let doc
       try { doc = command === 'show' && diaries.has(args[0])
