@@ -58,10 +58,10 @@ export function runtimeCall(o, signal) {
     if (['remember', 'update'].includes(command) && containsSecret(args)) throw new Failure('secret-content');
     const positional = [], fields = {};
     const allowed = {
-      status: [], recall: ['titles', 'limit', 'project'], show: [], chain: ['depth'], prompt: [],
+      status: [], recall: ['titles', 'limit', 'project'], candidates: ['project'], show: [], chain: ['depth'], prompt: [],
       tree: ['from', 'depth'], taxonomy: ['list'], 'agent-config': [], 'query-log': ['limit'],
       'diary-search': ['limit', 'max-chars', 'mode'], 'diary-fragment': ['neighbors', 'max-chars'],
-      remember: ['title', 'importance', 'parent', 'project'], update: ['title', 'content', 'parent']
+      remember: ['title', 'importance', 'parent', 'project', 'exact-revision'], update: ['title', 'content', 'parent', 'expected-revision']
     }[command];
     if (!allowed) throw new Failure('invalid');
     for (let i = 0; i < args.length; i++) {
@@ -71,7 +71,7 @@ export function runtimeCall(o, signal) {
       fields[key] = ['titles', 'list'].includes(key) ? true : inline ?? args[++i];
       if (fields[key] === undefined) throw new Failure('invalid');
     }
-    const count = command === 'diary-fragment' ? 2 : ['recall', 'show', 'chain', 'remember', 'update', 'diary-search'].includes(command) ? 1 : 0;
+    const count = command === 'diary-fragment' ? 2 : ['recall', 'candidates', 'show', 'chain', 'remember', 'update', 'diary-search'].includes(command) ? 1 : 0;
     if (positional.length !== count || positional.some(value => !value.trim())) throw new Failure('invalid');
     if (['show', 'chain', 'update', 'diary-fragment'].includes(command) && !validId(positional[0])) throw new Failure('invalid');
     const query = new URLSearchParams();
@@ -93,10 +93,13 @@ export function runtimeCall(o, signal) {
         details = result.hits.map(hit => ({ ...hit.memory, score: hit.score }));
         break;
       }
+      case 'candidates':
+        details = await runtime.candidates({ content: positional[0], ...(fields.project ? { project: fields.project } : {}) });
+        break;
       case 'show':
       case 'remember':
       case 'update': {
-        const payload = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key === 'parent' ? 'parent_id' : key, value]));
+        const payload = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key === 'parent' ? 'parent_id' : key.replaceAll('-', '_'), value]));
         if (command === 'remember') payload.content = positional[0];
         const entry = command === 'show' ? await runtime.request('GET', `/v1/memories/${positional[0]}`)
           : command === 'remember' ? await runtime.write(payload)
